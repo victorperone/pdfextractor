@@ -187,6 +187,14 @@ def detect_visual_table(
                                            cell.bbox.x1, cell.bbox.y1, to_page)
             cell.text = _join_cell_tokens(cell.tokens)
             cell.confidence = .55 if cell.tokens else .35
+    # The page OCR reads the vertical rules as "|"; inside the cells they would
+    # count as embedded pipes (the garble signal below) and stay in the text.
+    boxes = [cell.bbox for cell in cells if cell.bbox is not None]
+    for cell in cells:
+        kept = _without_ruling_glyphs(cell.tokens, boxes)
+        if kept != cell.tokens:
+            cell.tokens = kept
+            cell.text = _join_cell_tokens(kept)
     if cell_tokens and not _has_visual_table_text_support(cells, grid):
         return None
     from .headers import infer_visual_header_rows
@@ -208,6 +216,98 @@ def detect_visual_table(
         method=TableMethod.VISUAL_MODEL,
         header_rows=infer_visual_header_rows(cells, image, raster_bbox),
     )
+
+
+_OCR_SOURCES = frozenset({"ocr_region", "ocr_page"})
+
+
+def strip_cell_ruling_glyphs(table: StructuredTable) -> None:
+    """Strip the rules that OCR read at the edges of a cell's text.
+
+    Each cell of a ruled raster table is re-read from a crop that includes its
+    own rules, which come back as bars around the value ("| R$ 572,85 |",
+    V9 p66). Bars at the start or end of the text of such a cell are its
+    rules and are removed, together with bar-only tokens lying on a column
+    boundary. Bars inside the text ("A | B") may be content and stay. A cell
+    of a native table read from PDF text keeps its text: there, rules are
+    paths and a "|" glyph is content.
+    """
+    boxes = [cell.bbox for cell in table.cells if cell.bbox is not None]
+    bars = "".join(_RULING_GLYPHS)
+    for cell in table.cells:
+        if table.method != TableMethod.VISUAL_MODEL and not any(
+            str(getattr(getattr(token, "source", None), "value", "")) in _OCR_SOURCES
+            or any(str(ref.source.value) in _OCR_SOURCES for ref in getattr(token, "sources", None) or ())
+            for token in cell.tokens
+        ):
+            continue
+        kept = _without_ruling_glyphs(cell.tokens, boxes)
+        if kept != cell.tokens:
+            cell.tokens = kept
+        cell.text = cell.text.strip().strip(bars + " ").strip()
+
+
+def detect_remaining_visual_tables(
+    page: NativePageEvidence,
+    image: Any,
+    found: list[StructuredTable],
+    *,
+    tokens: list[TextToken] | None = None,
+    structure_engine: Any | None = None,
+    limit: int = 4,
+) -> list[StructuredTable]:
+    """Find the other ruled tables of a raster that already gave one.
+
+    The grid search returns the strongest ruling network of an image, so a
+    scanned page (a single image object) holding two tables only ever gave
+    the first; the cells of the others became loose text. Each table found
+    is hidden (painted white, with the rules on its border) and the search
+    runs again, until no new grid appears or ``limit`` is reached. Every new
+    table passes the same container and text-support checks as the first,
+    and one that reaches into a table already found ends the search. Only an
+    image that already holds a table found is searched again: a table that is
+    an image object of its own is left to the per-image search (V8 p4), and
+    its grid is hidden so that the search goes on.
+    """
+    boxes = [fragment.bbox for table in found for fragment in table.page_fragments
+             if fragment.page_index == page.page_index and fragment.bbox is not None]
+    if not boxes:
+        return []
+    tolerance = max(3.0, min(page.bbox.width, page.bbox.height) * 0.01)
+    images = [item.bbox for item in page.objects.images if item.bbox is not None]
+    holding = [image_box for image_box in images
+               if any(_contains_with_tolerance(image_box, box, tolerance) for box in boxes)]
+    import numpy as np
+
+    rotation = page.objects.rotation
+    if rotation % 360:
+        from structured_pdf_text.ocr.image_views import canonicalize_page_image
+
+        image = canonicalize_page_image(image, rotation)
+    canvas = np.array(image, copy=True)
+    height, width = canvas.shape[:2]
+    x_scale, y_scale = width / page.bbox.width, height / page.bbox.height
+    # The outer rules are drawn on the table's edge; hide them with it.
+    margin = _SEPARATOR_TOLERANCE_PT
+    tables: list[StructuredTable] = []
+    for index in range(limit):
+        for box in boxes:
+            x0 = max(0, int((box.x0 - margin - page.bbox.x0) * x_scale))
+            y0 = max(0, int((box.y0 - margin - page.bbox.y0) * y_scale))
+            x1 = min(width, int(math.ceil((box.x1 + margin - page.bbox.x0) * x_scale)))
+            y1 = min(height, int(math.ceil((box.y1 + margin - page.bbox.y0) * y_scale)))
+            canvas[y0:y1, x0:x1] = 255
+        table = detect_visual_table(
+            page, canvas, table_id=f"page-{page.page_index + 1}:visual-grid-r{index + 1}",
+            tokens=tokens, structure_engine=structure_engine, page_rotation=0,
+        )
+        box = table.page_fragments[0].bbox if table is not None and table.page_fragments else None
+        if box is None or any(box.intersection(other) is not None for other in boxes):
+            break
+        boxes.append(box)
+        if any(_contains_with_tolerance(image_box, box, tolerance) for image_box in holding):
+            tables.append(table)
+    return tables
 
 
 def _without_sliver_slots(grid: VisualGrid) -> VisualGrid:
@@ -399,6 +499,71 @@ def _join_cell_tokens(tokens: list[Any]) -> str:
     return join_table_tokens(tokens)
 
 
+# Glyphs OCR engines return for a vertical table rule.
+_RULING_GLYPHS = frozenset("|¦│┃‖")
+
+
+def drop_ruling_glyphs(tokens: list[Any], table: StructuredTable, *, strip_glued: bool = True) -> list[Any]:
+    """Remove the vertical rules that OCR read as "|" from a ruled table's tokens.
+
+    A bar lying on a column boundary of the detected grid is the rule itself:
+    a token made only of bars there is dropped, and bars at the end of a token
+    that touches the boundary ("|5", "tampa|") are stripped, the box shrinking
+    by the width of the stripped glyphs. Bars elsewhere (inside a cell, between
+    letters, outside the table) are content and stay. Left in place, one rule
+    glyph sorted into the wrong column made the validation reject a correct
+    grid (V10 p4), and others ended inside the cell text.
+
+    With ``strip_glued=False`` only whole bar tokens are dropped and every
+    other token is the same object: an OCR engine that integrates its own
+    deferred result recognises its evidence by identity.
+    """
+    return _without_ruling_glyphs(tokens, [cell.bbox for cell in table.cells if cell.bbox is not None],
+                                  strip_glued=strip_glued)
+
+
+def _without_ruling_glyphs(tokens: list[Any], boxes: list[BBox], *, strip_glued: bool = True) -> list[Any]:
+    """``drop_ruling_glyphs`` against the column boundaries of these cell boxes."""
+    if not boxes:
+        return list(tokens)
+    extent = BBox.union_all(boxes)
+    edges = sorted({box.x0 for box in boxes} | {box.x1 for box in boxes})
+    output = []
+    for token in tokens:
+        text = token.text
+        stripped = text.strip()
+        box = token.bbox
+        if not stripped or not any(char in _RULING_GLYPHS for char in (stripped[0], stripped[-1])):
+            output.append(token)
+            continue
+        glyph_width = box.width / max(len(text), 1)
+        tolerance = max(3.0, glyph_width)
+        if not (extent.y0 <= box.cy <= extent.y1 and extent.x0 - tolerance <= box.cx <= extent.x1 + tolerance):
+            output.append(token)
+            continue
+        near = lambda x: any(abs(x - edge) <= tolerance for edge in edges)  # noqa: E731
+        if not stripped.strip("".join(_RULING_GLYPHS) + " "):
+            if not near(box.cx):
+                output.append(token)
+            continue
+        if not strip_glued:
+            output.append(token)
+            continue
+        lead = len(text) - len(text.lstrip("".join(_RULING_GLYPHS) + " "))
+        trail = len(text) - len(text.rstrip("".join(_RULING_GLYPHS) + " "))
+        lead = lead if lead and near(box.x0) else 0
+        trail = trail if trail and near(box.x1) else 0
+        if not lead and not trail:
+            output.append(token)
+            continue
+        output.append(replace(
+            token,
+            text=text[lead:len(text) - trail],
+            bbox=BBox(box.x0 + lead * glyph_width, box.y0, box.x1 - trail * glyph_width, box.y1),
+        ))
+    return output
+
+
 def detect_visual_grid(image: Any) -> VisualGrid | None:
     """Detect a ruled grid in *image* using OpenCV morphological operations.
 
@@ -415,6 +580,49 @@ def detect_visual_grid(image: Any) -> VisualGrid | None:
         import numpy as np
     except ImportError:
         return None
+    original = _best_grid(image)
+    # A shadow or uneven lighting hides the rules inside it (V4 p160: a
+    # column lost). The flattened raster is a second look whose grid is kept
+    # only when it is richer; otherwise the original grid stands, so an evenly
+    # lit raster reads exactly as before.
+    flat_raster = _flatten_illumination(image)
+    if np.mean(np.asarray(flat_raster) < _RULE_THRESHOLD) > _MAX_FLATTENED_INK:
+        # Flattening did not leave a white field: dense text on a dark JPEG
+        # background (V4 p139) stays a quarter or more below the rule
+        # threshold, and the search chains glyphs and compression noise into
+        # "rules". Ruled pages measure at most 7 % here, text pages 19 %.
+        return original
+    flattened = _best_grid(flat_raster)
+    if flattened is not None and (original is None
+                                  or _robust_cell_count(flattened) > _robust_cell_count(original)):
+        return flattened
+    return original
+
+
+# Dark rules are pixels below this gray level (``_axis_aligned_grid``).
+_RULE_THRESHOLD = 215
+# Above this fraction of rule-dark pixels a flattened raster is not a
+# white field with rules and text on it, and it is not searched again.
+_MAX_FLATTENED_INK = 0.25
+
+
+def _robust_cell_count(grid: VisualGrid) -> int:
+    """Cells of *grid*, counting only slots at least 15 % as wide as the widest.
+
+    A rule reported twice a few points apart (JPEG ringing, V4 p165/p157)
+    adds a sliver slot per rule; it is not a column or a row when two grids of
+    the same raster are compared.
+    """
+    def slots(edges: tuple[float, ...]) -> int:
+        widths = [right - left for left, right in zip(edges, edges[1:])]
+        widest = max(widths, default=0.0)
+        return sum(width >= 0.15 * widest for width in widths)
+
+    return slots(grid.x_edges) * slots(grid.y_edges)
+
+
+def _best_grid(image: Any) -> VisualGrid | None:
+    """The richest of the axis-aligned, local and rule-aligned grids of *image*."""
     from .visual_alignment import align_ruling_lines
 
     plain = _axis_aligned_grid(image)
@@ -432,6 +640,30 @@ def detect_visual_grid(image: Any) -> VisualGrid | None:
                 len(candidate.x_edges)*len(candidate.y_edges) >= len(plain.x_edges)*len(plain.y_edges)):
             return replace(candidate, source_transform=to_source, raster_size=_image_size(raster))
     return plain
+
+
+def _flatten_illumination(image: Any) -> Any:
+    """Grayscale image divided by its estimated background.
+
+    The rule search thresholds gray levels, so a shadow or uneven lighting
+    across a scan (a dark gradient over the left edge, V4 p160/p168/p176)
+    turned the whole shaded area dark and hid the rules inside it: the grid
+    lost a column. The background is the image closed with a window much
+    larger than a rule or a glyph, which removes both; dividing by it leaves
+    rules and text on a uniform white field. A page already evenly lit is
+    left nearly unchanged.
+    """
+    import cv2
+    import numpy as np
+
+    array = np.asarray(image)
+    gray = cv2.cvtColor(array, cv2.COLOR_RGB2GRAY) if array.ndim == 3 else array
+    height, width = gray.shape[:2]
+    if min(width, height) < 80:
+        return gray
+    window = max(15, min(width, height) // 30) | 1
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (window, window)))
+    return cv2.divide(gray, np.maximum(background, 1), scale=255)
 
 
 def _local_grid(image: Any) -> VisualGrid | None:
@@ -492,7 +724,7 @@ def _axis_aligned_grid(image: Any) -> VisualGrid | None:
     """Keep the richer coherent network across dark and light ruling lines."""
     import numpy as np
 
-    candidate = _axis_aligned_grid_at_threshold(image, 215)
+    candidate = _axis_aligned_grid_at_threshold(image, _RULE_THRESHOLD)
     array = np.asarray(image)
     if not np.any((array > 215) & (array <= 235)):
         return candidate

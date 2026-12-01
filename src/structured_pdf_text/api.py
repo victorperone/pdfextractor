@@ -94,7 +94,13 @@ from .ocr.recovery import (
 )
 from .ocr.quality import assess_ocr_quality
 from .tables.detector import detect_tables_native
-from .tables.visual import detect_visual_table, detect_visual_table_in_region
+from .tables.visual import (
+    detect_remaining_visual_tables,
+    detect_visual_table,
+    detect_visual_table_in_region,
+    drop_ruling_glyphs,
+    strip_cell_ruling_glyphs,
+)
 from .tables.validation import (
     build_table_construction_diagnostics,
     validate_table_geometry,
@@ -1066,6 +1072,26 @@ class PdfTextExtractor:
                         if self.config.enable_tables or mode in {ExtractionMode.BALANCED, ExtractionMode.OCR}:
                             partial_reasons.append("visual_table_detection_unavailable")
 
+                # A scanned page is one image holding every table; the grid
+                # search returns its strongest ruling network only. Hide each
+                # table found and search the rest of the raster again.
+                if _should_run_visual and _visual_candidates:
+                    try:
+                        _visual_candidates.extend(detect_remaining_visual_tables(
+                            native_page, table_structure_image, tables + _visual_candidates,
+                            tokens=structure_tokens,
+                        ))
+                    except FatalExtractionError:
+                        raise
+                    except Exception as exc:
+                        raise_if_resource_exhausted(
+                            exc, page_index=page_index, stage="visual_table_detection",
+                            details=_process_memory_snapshot(),
+                        )
+                        warnings.append(
+                            f"Visual table detection unavailable: {type(exc).__name__}: {exc}"
+                        )
+
                 # VQ-22: for each image region not yet explained by any detected table,
                 # try a crop-based visual detection to find additional raster tables.
                 if _should_run_visual and table_structure_image is not None:
@@ -1118,6 +1144,7 @@ class PdfTextExtractor:
                         _visual_candidates.extend(detect_ocr_track_tables(
                             native_page, regions, table_structure_image,
                             tables + _visual_candidates,
+                            page_tokens=unmatched_ocr_tokens,
                         ))
                     except FatalExtractionError:
                         raise
@@ -1252,6 +1279,9 @@ class PdfTextExtractor:
                         warnings.append(f"Table cell OCR refinement unavailable: {type(exc).__name__}: {exc}")
                         raise_if_resource_exhausted(exc, page_index=page_index, stage="table_cell_ocr", details=_process_memory_snapshot())
                         partial_reasons.append("table_cell_ocr_unavailable")
+                # Cell re-reads include the cell's own rules ("| R$ 572,85 |").
+                for table in tables:
+                    strip_cell_ruling_glyphs(table)
                 try:
                     (
                         tables,
@@ -3236,22 +3266,26 @@ def _refine_visual_table_ocr(
         if target is not None:
             engine.discard_selected_tokens(target)
         raise
+    # The re-read sees the table's vertical rules and returns them as "|".
+    # Bars glued to a value are left to the cell-level cleanup: the engine
+    # integrates its own result tokens and recognises them by identity.
+    tokens = drop_ruling_glyphs(list(result.tokens), table, strip_glued=False)
     if target is not None:
         try:
-            if not result.tokens:
+            if not tokens:
                 return None
             refined_table = detect_visual_table_in_region(
                 page=page, image=page_image, region=table_bbox, table_id=table.table_id,
-                tokens=list(result.tokens),
+                tokens=list(tokens),
             )
             candidate = _preserve_visual_grid(table, refined_table)
             if candidate is table:
-                candidate = _project_reading_onto_grid(table, result.tokens)
+                candidate = _project_reading_onto_grid(table, tokens)
             prepared = engine.token_refinement_policy.prepare_visual_table(table, candidate)
             if not engine.token_refinement_policy.accept_visual_table(table, prepared):
                 return None
             target.stage_candidate(prepared, preserve_cell_evidence=prepared is not candidate)
-            engine.integrate_selected_tokens(result.tokens, target)
+            engine.integrate_selected_tokens(tokens, target)
             return table, target.ocr_lines, target.ocr_tokens, result.ocr_passes, result.ocr_batches
         except IntegrationRejected:
             return None
@@ -3259,7 +3293,7 @@ def _refine_visual_table_ocr(
             engine.discard_selected_tokens(target)
     refined_tokens = [
         replace(token, provenance="visual_table_refinement")
-        for token in result.tokens
+        for token in tokens
     ]
     if not refined_tokens:
         return None

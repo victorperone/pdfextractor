@@ -21,6 +21,12 @@ def _rebuild_table_ocr_lines(table: Any, lines: list[TextLine], page_index: int,
     source_tokens = [token for line in lines for token in line.tokens]
     if not source_tokens:
         return lines
+    # OCR reads the table's vertical rules as "|": they are not cell text.
+    from structured_pdf_text.tables.visual import drop_ruling_glyphs
+    from structured_pdf_text.document import TableMethod
+
+    source_tokens = drop_ruling_glyphs(source_tokens, table, strip_glued=False)
+    raster = getattr(table, "method", None) == TableMethod.VISUAL_MODEL
     # token.rotation is provenance metadata, not a command to mutate the table
     # structure.  By the time tokens reach this function their bbox coordinates
     # are already in canonical page space (box_transform was applied in
@@ -56,6 +62,9 @@ def _rebuild_table_ocr_lines(table: Any, lines: list[TextLine], page_index: int,
             selected.pop()
         if selected:
             cell.text = join_table_tokens(selected)
+            if raster:
+                # A bar glued to the value at the cell edge is its rule.
+                cell.text = cell.text.strip().strip("|¦│┃‖ ").strip()
             if bind_cell_evidence:
                 cell.tokens = list(selected)
             cell_tokens[(cell.row, cell.col)] = selected

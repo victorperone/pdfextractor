@@ -276,7 +276,8 @@ def reconstruct_ocr_layout(
                 kind = RegionKind.CAPTION
             elif bottom and ratio < 0.88:
                 kind = RegionKind.FOOTNOTE
-            elif short_heading and (ratio >= OCR_TITLE_LINE_RATIO or (gap_above > body_height * 2.5 and (centered or numbered or uppercase_ratio >= 0.65))):
+            elif (short_heading and _cell_gaps(line) < 2
+                  and (ratio >= OCR_TITLE_LINE_RATIO or (gap_above > body_height * 2.5 and (centered or numbered or uppercase_ratio >= 0.65)))):
                 kind = RegionKind.TITLE
             elif top and (centered or uppercase_ratio >= 0.75):
                 kind = RegionKind.HEADER
@@ -317,6 +318,20 @@ def reconstruct_ocr_layout(
                 heading_level=None,
             ))
     return reclassify_ocr_regions(output, page_height=page_bbox.height)
+
+
+def _cell_gaps(line: TextLine) -> int:
+    """Gaps between the words of a line wider than twice its height.
+
+    A table row has one at each cell boundary; the words of a heading are
+    evenly spaced. A row starting with a number ("001 peças de reposição
+    25/09/2026 …") otherwise passes the heading rule and leaves the table
+    region as a Markdown heading (V9 p76, V10 p4). A line read as a single
+    token has no measurable gap and is not affected.
+    """
+    words = sorted((token for token in line.tokens if token.text.strip()), key=lambda token: token.bbox.x0)
+    height = line.bbox.height
+    return sum(right.bbox.x0 - left.bbox.x1 > 2.0 * height for left, right in zip(words, words[1:]))
 
 
 def _is_embedded_in_paragraph(

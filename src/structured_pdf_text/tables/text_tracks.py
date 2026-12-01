@@ -308,7 +308,9 @@ def detect_borderless_tables(
         box = BBox.union_all([line.bbox for line in candidate.lines])
         if any(box.overlap_ratio(t.page_fragments[0].bbox) >= .5 for t in tables):
             continue
-        tables.append(_build_table(page, region, candidate, f"{table_id}-{len(tables)+1}"))
+        table = _build_table(page, region, candidate, f"{table_id}-{len(tables)+1}")
+        if table is not None:
+            tables.append(table)
     return tables
 
 
@@ -812,8 +814,10 @@ def _build_table(
     region: LayoutRegion,
     candidate: _Candidate,
     table_id: str,
-) -> StructuredTable:
+) -> StructuredTable | None:
     """Construct a :class:`~structured_pdf_text.document.StructuredTable` from an accepted *candidate*.
+
+    Returns ``None`` when the candidate's rows are not in vertical order.
 
     Derives column edges as midpoints between consecutive anchors (bounded by
     the table bbox) and row edges as midpoints between consecutive line centres.
@@ -828,6 +832,11 @@ def _build_table(
     x_edges.extend((left + right) / 2.0 for left, right in zip(anchors, anchors[1:]))
     x_edges.append(table_bbox.x1)
     y_centers = [line.bbox.cy for line in lines]
+    if any(lower <= upper for upper, lower in zip(y_centers, y_centers[1:])) or any(
+            right <= left for left, right in zip(anchors, anchors[1:])):
+        # Rows out of vertical order (overlapping OCR lines of a tilted scan)
+        # are not a grid; their midpoints gave inverted cell boxes.
+        return None
     y_edges = [table_bbox.y0]
     y_edges.extend((top + bottom) / 2.0 for top, bottom in zip(y_centers, y_centers[1:]))
     y_edges.append(table_bbox.y1)
