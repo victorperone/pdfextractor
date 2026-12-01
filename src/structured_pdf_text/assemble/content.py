@@ -28,6 +28,7 @@ from structured_pdf_text.document import (
     detect_inline_style,
 )
 from structured_pdf_text.geometry import BBox
+from structured_pdf_text.tables.visual import is_ruling_glyph
 from structured_pdf_text.assemble.conservation import line_identity
 from structured_pdf_text.text.line_detector import lines_to_text
 from structured_pdf_text.text.normalize import normalize_reading_text
@@ -349,6 +350,11 @@ def _table_token_claim_strength(
                 return 2
         if id(token) in cell_python_ids:
             return 2
+        if is_ruling_glyph(token, table):
+            # A bar read on a column rule is the table's own drawing; it is
+            # never a cell token (drop_ruling_glyphs), so evidence cannot
+            # claim it.
+            return 1
         if cell_evidence_ids or cell_python_ids:
             return 0
 

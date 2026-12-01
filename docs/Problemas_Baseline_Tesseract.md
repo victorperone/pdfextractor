@@ -34,9 +34,11 @@ Situação após a **auditoria integral pós-RUN 015** (2026-11-25, commit `1717
 | T3-P09 | Regras de texto ajustadas aos corpora no pós-processamento Tesseract | **CRÍTICO** (era INFO; ALTO na 1ª versão desta auditoria) | P0 (ciclos §0.11 e §0.12) | `ocr/tesseract/postprocess.py`: marcadores V3/V4, IRINF do V6, "Página NNN" | **§0.11 (commit `c08cf7c`)**: literais V3/V4/V6 e supressões sem fundamento removidos (OF-01, OF-02, OF-10, OF-20); V3 87.75, V4 66.56, V6 95.55. **§0.12 (offline)**: regra "Página N" (OF-03) removida; os 351 títulos de página voltam (V3 141, V4 210); V3 87.75 → 62.58 e V4 66.56 → 60.30 pela convenção dos gabaritos (T3-P56); nenhuma palavra do gabarito, número ou tabela perdidos | 2 / 5 | **CORRIGIDO — VALIDADO OFFLINE** (§0.12; commit `5c21ec7`) | 015 (offline: `c08cf7c` + ciclo) | RUN 016 (§5) |
 | T3-P45 | Tabela nativa emitida duas vezes, com o título absorvido em células | ALTO | P2 (ação 8) | V11 p50, p93 | 013 = 015: tabela duplicada, título partido em células; `numeric` fp 13 na p50 | 0 / 5 | **PENDENTE** | 015 | Diagnóstico por etapa (nativo, sem OCR) |
 | T3-P46 | Texto nativo em colunas e lista detectados como tabela sem borda | ALTO | P2 (ação 8) | V11 p5, p98, p86, p3, p7, p102 e **p120** (lista + parágrafo + microtabela numa só tabela, palavras cortadas entre células: "av \| aliação") | 013 = 015: p5 + p98 = 12.8% das edições do V11 | 0 / 5 | **PENDENTE** | 015 | Diagnóstico por etapa; exige autorização (detector nativo) |
-| T3-P47 | Tabelas nativas sem borda empilhadas ou de formulário desmontadas | ALTO | P0 (ciclo §0.13) | V11 p57, p9, p37, p41, p54, p110, p115; parciais p45, p60, p63 | **§0.13 (offline)**: causa — tabela desenhada com um retângulo por célula, ignorada pelo nível 1; p9, p45, p54, p57, p110, p115, p120 com a forma do gabarito; p37 (1×2) e p41 (4×1) continuam | 1 / 5 | **CORRIGIDO — COM RESÍDUOS** (validado offline, §0.13; não commitado) | 015 | RUN 016 (§5) |
-| T3-P37 | Duas tabelas nativas lado a lado: fundidas ou desmontadas | ALTO | P0 (ciclo §0.13) | V9 p62, p72, p14 | **§0.13 (offline)**: mesma causa de T3-P47; as duas tabelas de p14, p62 e p72 com a forma do gabarito, sem perda de palavra | 1 / 5 | **CORRIGIDO — VALIDADO OFFLINE** (§0.13; não commitado) | 015 | RUN 016 (§5) |
-| T3-P57 | Estrutura de tabelas de OCR perdida: réguas lidas como "\|", uma tabela por imagem, linhas de tabela tomadas por título, sombra | ALTO | P0 (ciclo §0.13) | V4 (páginas "shadow", "jpeg", "blur"), V9, V10 p4, V11 | **§0.13 (offline, 195 páginas OCR/mistas com tabela)**: forma igual ao gabarito 156 → 178; `\|` nas células do V4 63 → 5 linhas | 1 / 5 | **CORRIGIDO — COM RESÍDUOS** (validado offline, §0.13; não commitado) | 015 | RUN 016 (§5) |
+| T3-P47 | Tabelas nativas sem borda empilhadas ou de formulário desmontadas | ALTO | P2 (resíduos) | V11 p37, p41 (resíduos); corrigidas p9, p45, p54, p57, p110, p115, p120 | **RUN 016 (§1.41)**: p9, p45, p54, p57, p110, p115, p120 com a forma do gabarito, como na validação offline da §0.13; p37 (1×2) e p41 (4×1) continuam como texto | 1 / 5 | **CORRIGIDO — COM RESÍDUOS** (confirmado na RUN 016) | 016 | Resíduos p37/p41: ciclo futuro |
+| T3-P37 | Duas tabelas nativas lado a lado: fundidas ou desmontadas | ALTO | — | V9 p62, p72, p14 | **RUN 016 (§1.41)**: as duas tabelas de p14, p62 e p72 com a forma do gabarito, sem palavra do gabarito perdida | 1 / 5 | **RESOLVIDO — confirmado na RUN 016** | 016 | — |
+| T3-P57 | Estrutura de tabelas de OCR perdida: réguas lidas como "\|", uma tabela por imagem, linhas de tabela tomadas por título, sombra | ALTO | P1 (resíduos) | V4 (páginas "shadow", "jpeg", "blur"), V9, V10 p4, V11 | **RUN 016 (§1.41)**: 22 páginas OCR/mistas passam à forma do gabarito, como na §0.13, sem piora; V9 82.17 (+6.01), V10 79.77 (+1.37), V11 80.32 (+8.64). Introduziu T3-P58 e T3-P59 (§0.14) | 1 / 5 | **CORRIGIDO — COM RESÍDUOS** (confirmado na RUN 016) | 016 | Resíduos da §0.13; RUN 017 (§5) |
+| T3-P58 | Linha de tabela OCR com "\|" sobre a régua repetida como texto solto depois da tabela | ALTO | P0 (ciclo §0.14) | V9 p49 (desde a RUN 016); V4 p185, p186 (desde a 015) | RUN 016: linhas 003–006 da V9 p49 duas vezes; `currency` fp do V9 4 → 12; único aviso `unaccounted_content` novo. Offline (§0.14): 0 linhas resgatadas, sem palavra perdida | 1 / 5 | **CORRIGIDO — VALIDADO OFFLINE** (§0.14; não commitado) | 016 | RUN 017 (§5) |
+| T3-P59 | Tempo de extração +18% a +90% pela segunda busca de grade em toda imagem escaneada | ALTO | P0 (ciclo §0.14) | todos os corpora com páginas escaneadas | RUN 016: V4 2493 → 3959 s, V11 576 → 1082 s, V8 391 → 619 s sem mudança de saída. Offline (§0.14): cadeia das 195 páginas com tabela −9% a −37% em V4, V5, V9, V10, V11; V3, V6, V8 estáveis | 1 / 5 | **PARCIAL** (§0.14; não commitado) | 016 | RUN 017 (§5); custo da busca na imagem original (ciclo futuro) |
 | T3-P43 | Mobília com contador de página sem rótulo | ALTO | P1 (ação 6) | V11: 18 linhas + 3 fundidas com o título (p61–p63, p66, p69, p70, p72, p74, p76, p78, p95, p96, p112); V10: 12 rodapés (inclinadas) | 014 = 015. Risco confirmado no componente (AI-06, §0.9): título numerado um por página na faixa de borda é suprimido em OCR e com fonte ≤ 1.1 × corpo (não observado nos corpora) | 1 / 5 | **CORRIGIDO — com resíduos** | 015 | Resíduos inclinados dependem de T3-P49; preservar casos ambíguos (§0.6, ação 2) |
 | T3-P06 | Títulos OCR ausentes ou com nível errado | ALTO | P2 (ação 10) | V4, V9, V10, V11 (raster) | 012 = 015: `heading_recall` V4 0.562, V9 0.457, V10 0.634; títulos F1 V11 0.693 | 3 / 5 | **PARCIAL** | 015 | t4 depois do referencial retificado; níveis dependem do documento inteiro (§0.5 OF-15) |
 | T3-P21 | Recall de OCR de texto limitado, inclusive em digitalização limpa | ALTO | P2 (ação 13; exige OCR) | V4 OCR (64 págs.); V11 F04 (p61, p63, p72, p75) e IDs alfanuméricos raster | V4 recall 0.894; V11: confusões O/0 em identificadores ("R075" → "RO75") em 19 páginas raster; p63 `numeric` fn 49 | 0 / 5 | **LIMITAÇÃO DA ENGINE** (configuração atual; hipótese pós-OCR H-esp não verificada) | 015 | Experimento de OCR autorizado (§1.31) |
@@ -57,7 +59,7 @@ Situação após a **auditoria integral pós-RUN 015** (2026-11-25, commit `1717
 | T3-P56 | Gabaritos de V3/V4 guardam o título da página só no delimitador "## Página NNN \| Título", contra a própria regra 1 | MÉDIO | decisão do responsável | V3 (144 páginas), V4 (222) | **§0.12 [F]**: com os títulos mantidos, V3 −25.16 e V4 −6.26 sem nenhuma perda de conteúdo; no V3 o rótulo é 21% do texto da página | — | **LIMITAÇÃO OU INCONSISTÊNCIA DO GABARITO** (novo, §0.12) | 015 (offline) | corrigir os gabaritos (título no corpo, como V6–V8) ou manter a convenção; exige autorização |
 | T3-P55 | Texto literal com sintaxe Markdown serializado sem escape (política escolhida para reduzir o CER bruto) | MÉDIO | P1 (ação 4) | Renderizador (todos os motores e o caminho nativo); nos corpora: "### " literal em 16 blocos do V5 vira título; "<limite>" da V6 p29 fica como HTML bruto | AI-07 reproduzido: `**literal**`, `[descrição](url)`, `### Texto literal`, `<b>literal</b>` passam sem escape; `_detect_code_lang` rotula "{nota fiscal}" como JSON | 0 / 5 | **PENDENTE — novo** (AI-07, §0.9) | 015 | Contrato de ida e volta texto → Markdown → AST, junto com T3-P52 |
 | T3-P41 | Parágrafos de texto nativo denso fundidos num bloco | MÉDIO | P2 (ação 12) | V4 p9–p40 | 227 das 417 fusões do V4; estimativa não oficial +1.6 na nota do V4 | 0 / 5 | **PENDENTE** — causa identificada (§1.31) | 015 | Exige autorização (nativo) |
-| T3-P33 | Exceção `Invalid BBox` na tabela por trilhas OCR | MÉDIO | P2 (ação 8) | V9 p36 | única causa do `partial` do V9: −1.0 na nota | 0 / 5 | **PENDENTE** | 015 | Rejeitar candidato sem sequência vertical válida (compartilhado; baixo risco) |
+| T3-P33 | Exceção `Invalid BBox` na tabela por trilhas OCR | MÉDIO | — | V9 p36 | **RUN 016 (§1.41)**: V9 `success`/`valid`, sem a exceção na p36; `text_tracks._build_table` rejeita candidato com linhas fora de ordem (§0.13, O5) | 1 / 5 | **RESOLVIDO — confirmado na RUN 016** | 016 | — |
 | T3-P07 | Tabelas sem borda e ordem embaralhada (híbridas) | MÉDIO | P2 | V5 p3, p30 | V5 CER 0.109 | 0 / 5 | **PENDENTE** | 015 | Diagnóstico por etapa |
 | T3-P38 | Fusão de parágrafos independentes em OCR denso | MÉDIO | P3 | V4 p137 | V4 fusões no nível da 008 | 3 / 5 | **CORRIGIDO — com resíduos** (011) | 015 | — |
 | T3-P20 | Parágrafos OCR quebrados no meio da frase | MÉDIO | — (encerrado) | V4, V9, V10 | ganhos da 009 mantidos | 5 / 5 | **PARCIAL** | 015 | Encerrado |
@@ -133,6 +135,8 @@ Referência consolidada do projeto. Auditoria **sem alteração** de código, te
 - **Ciclo T3-P09/T3-P27/T3-P54 (§0.11)**: regras de texto dos corpora removidas; mobília só por estrutura e só sem preservação. Offline: V3 87.75 (−5.13), V4 66.56 (−0.30), V6 95.55 (−0.74), demais iguais; V3 p116 recuperada; nenhuma palavra do gabarito, número ou tabela perdidos; com preservação, 0 supressões (eram 1 443). T3-P09 fica PARCIAL (regra "Página N" restrita, dependente de T3-P52).
 - **Ciclo T3-P52 (§0.12)**: o renderizador reserva o delimitador `## Página N` (conteúdo que colide sai com `&#80;ágina`, mesmo texto para o avaliador); a regra "Página N" saiu do pós-processamento. Offline: V3 62.58 (−25.16), V4 60.30 (−6.26), demais idênticos; nenhuma palavra do gabarito, número ou tabela perdidos; um só delimitador por página nas duas configurações. Registrado T3-P56 (gabaritos). Avaliador inalterado.
 - **Ciclo de estrutura tabular (§0.13)**: tabelas nativas desenhadas célula a célula passam a ser candidatas; réguas lidas pelo OCR como "|" saem das células e da validação; várias tabelas por imagem; linhas de tabela OCR deixam de ser título; sombra tratada por uma segunda busca. Nativas: 289 → 317 de 399 páginas com a forma do gabarito, 0 piores. OCR: 156 → 178 de 195. Nenhuma palavra do gabarito perdida nas nativas; resíduos na §0.13.
+- **RUN 016 (§1.41)**: confirma os ciclos §0.10 a §0.13 (`bccd1fe`). Notas V3 62.64, V4 60.95, V5 86.49, V6 95.56, V7 99.44, V8 98.75, V9 82.17, V10 79.77, V11 80.32; 50 páginas passam à forma do gabarito, nenhuma piora; T3-P37 e T3-P33 resolvidos. O ciclo introduziu uma duplicação de linhas de tabela (T3-P58) e +18% a +90% no tempo de extração (T3-P59).
+- **Ciclo §0.14**: T3-P58 corrigido e T3-P59 reduzido, validados só em páginas com tabela; confirmação na RUN 017 (§5).
 - **Nenhum problema foi declarado resolvido nesta auditoria** sem confirmação em rodada completa; T3-P44 passa a CORRIGIDO — com resíduos, não a RESOLVIDO.
 
 ### §0.2 Problemas ativos
@@ -1205,6 +1209,96 @@ Resultados:
 | **T3-P47** | **CORRIGIDO — COM RESÍDUOS (validado offline)** | V11 p9, p45, p54, p57, p110, p115, p120 corrigidas; p37 e p41 (1×2, 4×1) continuam |
 | **T3-P57** | **CORRIGIDO — COM RESÍDUOS (validado offline)** (novo) | estrutura de tabelas OCR perdida (O1–O5): 156 → 178 de 195 páginas; resíduos acima |
 ---
+
+### §0.14 Ciclo T3-P58 / T3-P59 — régua lida como "|" pertence à tabela e segunda busca de grade só quando a normalização altera réguas (2026-12-01; não commitado)
+
+**Pedido do responsável (2026-12-01)**:
+- Avaliar a RUN 016 e as correções do ciclo §0.13, com atenção a tabelas e valores monetários.
+- Verificar os logs das extrações por CLI (fora do modo campanha).
+- TDD: planejar, testar antes, implementar, conferir com o plano, rodar os testes e extrair só páginas selecionadas.
+- Só regras genéricas, utilizáveis em documentos reais; nada específico do corpus de teste.
+- Decisão do responsável: **não** corrigir "RS", "R5" ou "Rs" para "R$" (inferência sobre o texto lido).
+- Base: commit `bccd1fe` (ciclo §0.13, RUN 016).
+
+#### Diagnóstico [F]
+
+**T3-P58 — linha de tabela OCR repetida como texto solto**:
+- Na V9 p49, as linhas 003 a 006 saíam na tabela e de novo depois dela, ainda com "|". Na RUN 016, esse foi o único aviso `unaccounted_content` novo nos 9 corpora. A V4 p185 e a p186 já tinham o mesmo defeito desde a 015 ("| HYB-185-02 20,50 B" depois da tabela).
+- Extração isolada da página, com o TSV em cache, reproduziu o defeito: `content_fallback_lines` 4.
+- Cadeia causal:
+  1. o OCR da página lê a régua vertical como um token "|";
+  2. o ciclo §0.13 tira esse token das células (`drop_ruling_glyphs`), mas a linha original do OCR o conserva;
+  3. com células que carregam evidência, a posse de um token é decidida só por identidade (`_table_token_claim_strength`), sem recurso à geometria;
+  4. o "|" fica sem dono; a linha só é da tabela se todos os seus tokens forem (`_attach_table_source_line_claims`);
+  5. o razão de conservação recebe a linha sem dono e a reinsere como texto (`conservation-fallback`).
+- Efeito na RUN 016: `currency` fp do V9 4 → 12 (4 linhas com 2 valores cada) e "+55 palavras fora do gabarito" no V9. Essas palavras já apareciam na validação offline da §0.13 e **não foram inspecionadas**.
+
+**T3-P59 — tempo de extração**:
+- RUN 016 contra a 015: +18% a +90% por documento, inclusive no V8 (+58%), cuja saída não mudou.
+- As cadeias da §0.13, com as mesmas páginas e o mesmo cache, atribuem o salto à etapa `ocr_o6`, que introduziu a segunda busca de grade na imagem normalizada (V3 114 → 189 s, V9 333 → 483 s, V8 277 → 335 s).
+- A frase da §5.0n que dava o tempo como "dentro do ruído" estava errada: a segunda busca rodava em toda imagem escaneada, não só nas páginas com tabela.
+- Perfil de duas páginas do V8 (TSV em cache): a busca de grade leva cerca de 85% do tempo, e `align_ruling_lines` 28 dos 35 s, em 90 chamadas. A busca na imagem **original**, que já existia na 015, é a parte mais cara. Na `ocr_o5`, que só buscava na imagem normalizada, a cadeia foi mais rápida que na `ocr_o4` (V4 626 → 308 s, V6 412 → 115 s).
+
+**Moeda**:
+- Além da V9 p49, os erros de `currency` da 016 são leituras OCR de páginas degradadas do V4. Exemplos:
+  - "R$" lido como "RS", "R5" ou "Rs" (15 casos);
+  - valor truncado ("R$ 14 145.00a");
+  - dígito errado ("R$ 13.565,00" por "R$ 13.580,00").
+- Por decisão do responsável, nenhum deles é corrigido.
+
+**Logs da CLI**: além da V9 p49, só avisos que já existiam na 015:
+- "OCR produced no tokens" em V10 (19 páginas) e V11 (4), vazias também no gabarito;
+- `suspected_ocr_garble` na V4 p167 e p168;
+- os demais `unaccounted_content`.
+
+#### Implementação
+
+| Problema | Arquivo | Mudança |
+|---|---|---|
+| T3-P58 | `tables/visual.py` | `is_ruling_glyph(token, table)`: verdadeiro para o token só de barras que `drop_ruling_glyphs` descarta, isto é, sobre uma fronteira de coluna da tabela |
+| T3-P58 | `assemble/content.py` | `_table_token_claim_strength`: esse token tem posse geométrica (1) da tabela. Barras dentro de células continuam sem posse; o razão de conservação não foi alterado e continua acusando perdas reais |
+| T3-P59 | `tables/visual.py` | `_flattening_moves_a_rule`: a busca na imagem normalizada só roda se os pixels que mudam de lado de um limiar de régua (215 ou 235) contiverem um traço horizontal ou vertical do comprimento mínimo de régua. `_shortest_rule` é o menor elemento estruturante das buscas: `min(max(12, lado // 24), max(16, lado // 120))` |
+| — | `tables/visual.py` | Limiares das buscas em `_RULE_THRESHOLD` e `_LIGHT_RULE_THRESHOLD`, sem mudança de comportamento |
+
+**Desvio do plano**: a correção de T3-P58 ficou na posse do token (`assemble/content.py`), e não em `api.py` ou `tables/ocr_lines.py`. O diagnóstico mostrou que a perda acontece na posse; o critério continua sendo o mesmo do descarte.
+
+**Critérios de T3-P59 descartados por medição** (sem OCR, 410 páginas OCR/mistas, 4 px/pt, contra as 19 páginas em que a busca normalizada vence):
+- amplitude do fundo estimado: páginas vencedoras com fundo uniforme, sem corte limpo;
+- fração de pixels que mudam de classe: vencedoras de 0,02% a 17%, sem corte limpo;
+- traço de régua presente só numa das imagens: roda em mais páginas (269 contra 232);
+- leitura axial simples das réguas como sonda: perde 17 das 19 vencedoras;
+- elemento da busca principal (lado / 24) no critério adotado: perde 3 vencedoras.
+
+#### Validação (só páginas com tabela, conforme pedido)
+
+- **V9 p49 isolada**: `content_fallback_lines` 4 → 0; linhas 003 a 006 uma vez só; o resto da página igual.
+- **Cadeia OCR** (`ocr_o10`, 195 páginas OCR/mistas com tabela, TSV em cache):
+  - idêntica à `ocr_o9` em 192 páginas;
+  - diferem a V9 p49 e a V4 p185/p186, só sem as linhas repetidas; as três linhas de cada tabela continuam nela;
+  - 178/195 na forma do gabarito, como antes; nenhuma palavra do gabarito perdida.
+- **Tempo da cadeia** (`ocr_o9` → `ocr_o10`): V9 610 → 437 s, V4 964 → 784, V10 66 → 53, V5 29 → 18, V11 494 → 449; V3 194 → 190, V6 492 → 498, V8 357 → 354.
+  - Ainda acima da `ocr_o4` (sem normalização): V9 +31%, V4 +25%, V11 +36%, V3 +67%.
+- **Páginas sem tabela** (amostra de 65 páginas OCR/mistas, `detect_visual_grid` na página inteira, sem OCR): 495 → 441 s; grades idênticas nas 65.
+- **Critério adotado nas 410 páginas**: a segunda busca roda em 232; nenhuma das 19 páginas vencedoras é pulada; custo de 26 ms por página.
+- **Triagem de grades nas 215 páginas sem tabela** (`grid_scan.py`): não concluída (interrompida a pedido do responsável). Pela construção, a mudança só deixa de executar a segunda busca, e nunca a acrescenta: nenhuma grade nova pode surgir onde a triagem da §0.13 não achou nenhuma (só a V4 p139, que a guarda de densidade já descarta). A amostra de 65 páginas sem tabela confirmou as mesmas grades.
+
+#### Testes
+
+- `tests/test_table_ruling_glyphs.py`:
+  - linha lida com "|" sobre a régua é da tabela e não se repete como texto (sem `conservation-fallback`);
+  - barra dentro de célula não tem posse da tabela.
+- `tests/test_visual_multiple_tables.py`:
+  - imagem uniformemente iluminada busca réguas uma vez só;
+  - imagem com sombra ainda é buscada duas vezes.
+- **Discriminância** contra `bccd1fe`: os 3 testes que descrevem os defeitos falham; o de sombra passa nos dois, porque é a proteção contra cortar demais.
+- **Suíte completa**: 3674 aprovados, 13 falhas (as de T3-P14, iguais às de `5c21ec7`), 4 pulados, 4 xfail.
+
+#### Status ao fim do ciclo (validação offline; confirmação na RUN 017)
+
+| Problema | Status | Motivo |
+|---|---|---|
+| **T3-P58** | **CORRIGIDO — VALIDADO OFFLINE** (novo) | V9 p49 e V4 p185/p186 sem linhas repetidas nas 195 páginas com tabela |
+| **T3-P59** | **PARCIAL** (novo) | segunda busca cortada onde não pode mudar a grade; o tempo continua acima da 015, porque a busca na imagem original domina o custo |
 
 ## §0-h (histórico) Estado em 2026-11-24 (pós-RUN 014) — substituído pela §0 de 2026-11-25
 
@@ -3842,6 +3936,63 @@ Constantes novas: 0.25, 20, 0.5 (e 0.5 de área coberta). Nenhum número vem da 
 
 **Conclusão**: T3-P44 **CORRIGIDO — com resíduos**, confirmado na RUN 015 quanto à recuperação de conteúdo e à estabilidade (nenhuma outra página mudou). **Não** declarado resolvido: a p71 continua com ordem invertida (agora também no parágrafo que estava certo), perde "FG-711", traz lixo do carimbo na tabela, insere a tabela no meio de um parágrafo e segue sem aviso; a regra tem um único positivo real. Novos problemas e a auditoria de overfitting estão na §0.
 
+### §1.41 RUN 016: confirmação do ciclo de estrutura tabular (análise de 2026-12-01, commit `bccd1fe`)
+
+**Rodada**: `output/tesseract/016/`, 2026-12-01 11:06:47–13:44:06 UTC, executada pelo responsável. Baseline: `output/tesseract/015/` (`1717bd5`); baseline imediata das notas: `5c21ec7` (§5.0m).
+
+**Verificações operacionais**:
+
+| Item | Resultado |
+|---|---|
+| Status | 9/9 com extração e métricas `exit 0`, `rank_eligible`. O V9 passa de `partial_success`/`partial` para `success`/`valid`: a exceção `Invalid BBox` da p36 sumiu (T3-P33) |
+| Commit | `implementation_commit bccd1fe` |
+| Configuração | `settings` e `extractor_flags` iguais aos da 015 (8 threads, `preserve_headers_footers: false`); métricas aplicáveis iguais |
+| Hashes | `input_hashes` iguais aos da 015 |
+| Saídas | V5, V7 e V8 idênticas byte a byte à 015 |
+| Avisos | some `table_structure_uncertain` (V10 p4) e a exceção da V9 p36; some `unaccounted_content` da V11 p118; **novo** `unaccounted_content` na V9 p49 (T3-P58) |
+| Tempo de extração (015 → 016) | V3 348 → 583 s; V4 2493 → 3959; V5 87 → 112; V6 606 → 849; V7 169 → 199; V8 391 → 619; V9 619 → 978; V10 540 → 857; V11 576 → 1082. **Regressão de +18% a +90%** (T3-P59) |
+
+**Notas (rubrica §1.16 inalterada, implementação independente)**:
+
+| Corpus | `5c21ec7` (esperado, §5.0m) | 016 | Δ | Categorias que mudam |
+|---|---|---|---|---|
+| V3 | 62.58 | 62.64 | +0.06 | célula relida na p94 |
+| V4 | 60.30 | 60.95 | +0.65 | TabEstr, TabCél |
+| V5 | 86.49 | 86.49 | 0 | idêntico |
+| V6 | 95.55 | 95.56 | +0.01 | "\|" fora de 4 células |
+| V7 | 99.44 | 99.44 | 0 | idêntico |
+| V8 | 98.75 | 98.75 | 0 | idêntico |
+| V9 | 76.16 | 82.17 | +6.01 | TabEstr, TabCél, Ordem, Listas, Texto |
+| V10 | 78.40 | 79.77 | +1.37 | TabCél, TabEstr |
+| V11 | 71.68 | 80.32 | +8.64 | todas as categorias |
+
+- Contra a 015, as quedas de V3 (93.14 → 62.64) e V4 (66.86 → 60.95) vêm dos ciclos §0.11 e §0.12 (mobília e convenção dos gabaritos, T3-P56), como previsto na §5.0m.
+
+**Tabelas, página a página contra `5c21ec7`** (forma das tabelas e palavras, comparadas com o gabarito):
+- **50 páginas passam à forma do gabarito**: V4 13, V9 8, V10 1, V11 28. São as 28 nativas e as 22 OCR/mistas da §0.13. **Nenhuma piora.**
+- V9 p92 e V11 p60: ganham uma das tabelas que faltavam.
+- V9 p25: a segunda tabela passa de 6×5 para 6×6, a forma do gabarito; a primeira continua 3×2 contra 5×3.
+- Palavras do gabarito marcadas como perdidas:
+  - V4: 9, todas releituras diferentes de células em páginas "shadow" e "blur" cuja forma melhora;
+  - V9: 2, na p92;
+  - V11: 1, na p66 (resíduo da §0.13).
+- **Páginas sem tabela que mudam**: V9 p15, p79, p83 e V11 p68, p73, p75, p83.
+  - O título sobe um nível e se aproxima do gabarito (V9 `###` → `##`, gabarito `#`; V11 `##` → `#`, igual ao gabarito).
+  - É o nível dinâmico de títulos no documento inteiro: linhas de tabela deixaram de contar como título (O3 da §0.13).
+- **Defeito introduzido**: na V9 p49, as linhas 003 a 006 da tabela também saem como texto solto depois dela (T3-P58).
+
+**Valores monetários (`currency`)**:
+- iguais à 015 em V3, V5, V6, V7, V8 e V10;
+- V11 0.909 → 1.000;
+- V9 0.970 → 0.961: fp 4 → 12, os 8 novos vindos da duplicação da p49;
+- V4 0.968, igual à 015: fn 44 e fp 21 são leituras OCR de páginas degradadas ("R$" lido como "RS", "R5" ou "Rs" em 15 casos; valores truncados ou com dígito errado). Por decisão do responsável, não há correção por inferência (§0.14).
+
+**Status confirmados**:
+- T3-P37: **RESOLVIDO**;
+- T3-P33: **RESOLVIDO**;
+- T3-P47 e T3-P57: **CORRIGIDO — COM RESÍDUOS**;
+- novos: T3-P58 e T3-P59 (§0.14).
+
 ## §2 Problemas — detalhamento
 
 ### T3-P00 | CRÍTICO | Executor sem tabelas e sem supressão de cabeçalho/rodapé — RESOLVIDO
@@ -5170,7 +5321,45 @@ Configuração: `build_config()` do executor (tesseract, balanced, pt-BR, adapti
 | 2026-11-19 | `pytest tests` (código com T3-P06 t3) | **3491 passed, 13 failed (exatamente as de T3-P14), 4 skipped, 4 xfailed**; 120 s |
 
 
-## §5 Próximo ciclo e critérios da RUN 016 (pós-estrutura tabular)
+## §5 Próximo ciclo e critérios da RUN 017 (pós-T3-P58/T3-P59)
+
+**Situação**:
+- **Ciclo de estrutura tabular**: commitado em `bccd1fe` e confirmado na RUN 016 (§1.41).
+- **Ciclo T3-P58/T3-P59**: implementado e validado só em páginas com tabela (§0.14).
+- **RUN 017**: executada pelo responsável depois do commit.
+- **Comparação**: baseline `output/tesseract/016/` (`bccd1fe`).
+
+### Critérios de aceitação da RUN 017
+
+- **Execução**: 9/9 com extração e métricas `exit 0`, `rank_eligible`, `success`/`valid`. Configuração, avaliador e hashes de entrada iguais aos da 016. `implementation_commit` = o commit deste ciclo.
+- **Saídas idênticas à 016**: V3, V5, V6, V7, V8, V10 e V11. Qualquer diferença é desvio a explicar.
+- **V9 e V4**: diferem da 016 só nas páginas com linhas repetidas.
+  - V9 p49 sem as linhas 003 a 006 depois da tabela;
+  - V4 p185 e p186 sem as linhas "HYB" depois da tabela;
+  - nenhuma palavra do gabarito perdida.
+- **Avisos**: nenhum `unaccounted_content` na V9 p49, na V4 p185 nem na p186; os demais avisos iguais aos da 016.
+- **`currency`**: V9 fp 12 → 4; demais corpora iguais à 016.
+- **Notas**: iguais às da 016, exceto V9 e V4, com pequena alta esperada (linhas repetidas fora). Valores não estimados.
+- **Tempo de extração**: abaixo da 016 nos corpora com páginas de tabela escaneadas.
+  - Pela cadeia da §0.14, a queda é maior em V4, V5, V9, V10 e V11.
+  - Ainda acima da 015 (T3-P59 PARCIAL); não é desvio.
+- **Não declarar** RESOLVIDO sem esses critérios: T3-P58 e T3-P59.
+
+### Próximo ciclo recomendado
+
+1. **RUN 017** pelo responsável.
+2. **T3-P59, custo da busca de grade na imagem original** (código compartilhado, exige autorização).
+   - `_local_grid` chama `align_ruling_lines` para cada rede de linhas candidata: 90 chamadas em duas páginas do V8.
+   - Medir e reduzir antes de qualquer outro ajuste de tempo.
+3. **Resíduos de tabela** (todos anteriores a este ciclo):
+   - tabelas a mais: V11 p3, p5, p7, p65, p86, p98, p102; V4 p91, p93, p117; V9 p51 (T3-P46);
+   - colunas a menos: V11 p47, p63;
+   - segunda tabela pequena: V9 p25, p45, p55;
+   - V9 p36, p56, p78; V11 p37, p41 (T3-P47); V4 p172 (inclinação); V11 p66;
+   - linha 007 fora da tabela na V9 p49.
+4. **Itens já recomendados** (§5.0m): OF-05, T3-P53, OF-11 e a decisão sobre T3-P56.
+
+## §5.0n (histórico) Próximo ciclo e critérios da RUN 016 (pós-estrutura tabular) — resultado na §1.41; substituído pela §5 do ciclo §0.14
 
 **Situação**:
 - **T3-P51 passo A**: commitado em `db3a49d` (§0.10).
@@ -5208,6 +5397,7 @@ Configuração: `build_config()` do executor (tesseract, balanced, pt-BR, adapti
   - nenhum aviso novo de "table detection unavailable" ou "OCR table structure unavailable";
   - T3-P44 mantido (V11 p71);
   - tempo de extração dentro do ruído. A normalização de iluminação faz uma segunda busca de grade nas páginas raster com tabela.
+  - **Correção (2026-12-01)**: a frase acima estava errada. A segunda busca rodava em toda imagem escaneada, e a RUN 016 ficou 18% a 90% mais lenta (T3-P59, §1.41).
 - **Não declarar** RESOLVIDO sem esses critérios: T3-P37, T3-P47, T3-P57, nem os ciclos anteriores (§5.0m).
 
 ### Próximo ciclo recomendado

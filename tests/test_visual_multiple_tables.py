@@ -199,3 +199,40 @@ def test_a_shadowed_raster_is_still_searched_after_flattening(monkeypatch) -> No
     fake = visual.VisualGrid((60.0, 320.0, 580.0, 840.0), (80.0, 120.0, 160.0, 200.0, 240.0), 0.9)
     monkeypatch.setattr(visual, "_best_grid", lambda array: fake if array.ndim == 2 else None)
     assert visual.detect_visual_grid(shadowed) is fake
+
+
+def test_an_evenly_lit_raster_is_searched_for_rules_once(monkeypatch) -> None:
+    """The flattened second look exists for uneven lighting. On an evenly lit
+    raster the background is one gray level and flattening cannot reveal a
+    rule; running the whole grid search again there cost every scanned page
+    of the run (+18 % to +90 % extraction time, RUN 016) for nothing."""
+    pytest.importorskip("cv2")
+    import numpy as np
+    import structured_pdf_text.tables.visual as visual
+
+    image = Image.new("RGB", (900, 600), "white")
+    _grid(ImageDraw.Draw(image), [], 60, 80, [260, 260, 260], _FIRST)
+    calls: list = []
+    real_best = visual._best_grid
+
+    def counting(array):
+        calls.append(np.asarray(array).ndim)
+        return real_best(array)
+
+    monkeypatch.setattr(visual, "_best_grid", counting)
+    grid = visual.detect_visual_grid(np.asarray(image))
+    assert grid is not None and (len(grid.x_edges), len(grid.y_edges)) == (4, 5)
+    assert calls == [3]
+
+
+def test_a_shadowed_raster_is_searched_a_second_time(monkeypatch) -> None:
+    pytest.importorskip("cv2")
+    import numpy as np
+    import structured_pdf_text.tables.visual as visual
+
+    image = Image.new("RGB", (900, 600), "white")
+    _grid(ImageDraw.Draw(image), [], 60, 80, [260, 260, 260], _FIRST)
+    calls: list = []
+    monkeypatch.setattr(visual, "_best_grid", lambda array: calls.append(np.asarray(array).ndim))
+    visual.detect_visual_grid(np.asarray(_shadowed(image)))
+    assert calls == [3, 2]

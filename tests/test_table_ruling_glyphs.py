@@ -132,3 +132,77 @@ def test_native_cell_text_keeps_its_bars() -> None:
     table = _cell_table(TableMethod.STRICT_GRID, ["| x |", "a|", "|b"], SourceKind.NATIVE_PDF)
     strip_cell_ruling_glyphs(table)
     assert [cell.text for cell in table.cells][:3] == ["| x |", "a|", "|b"]
+
+
+# --------------------------------------------------------------------------- ownership of a dropped rule
+
+
+def _page_with_table_and_ocr_line(table: StructuredTable, line: TextLine):
+    from structured_pdf_text.document import (
+        LayoutRegion,
+        PageDiagnostics,
+        PageStrategy,
+        RegionDecision,
+        RegionKind,
+        RegionQuality,
+        StructuredPage,
+    )
+
+    page_box = BBox(0, 0, 600, 800)
+    region = LayoutRegion(region_id="page-1:region-1", kind=RegionKind.FIGURE, bbox=page_box,
+                          layout_confidence=1.0, native_lines=[], ocr_tokens=list(line.tokens),
+                          ocr_lines=[line], quality=RegionQuality(RegionDecision.OCR_REGION))
+    return StructuredPage(page_index=0, bbox=page_box, regions=[region], tables=[table], raw_text="",
+                          reading_text="",
+                          diagnostics=PageDiagnostics(page_index=0, strategy=PageStrategy.OCR_CANDIDATE, reasons=[],
+                                                      native_chars=0, native_text_length=0))
+
+
+def test_a_row_read_with_a_rule_bar_is_owned_by_the_table_and_not_repeated_as_text() -> None:
+    """V9 p49: the page OCR read a row as "003 peças | 8 …". The table cells
+    hold every word of it but not the "|", which is the rule; the row line had
+    one token without an owner, stayed unclaimed, and the conservation ledger
+    appended the whole row again as loose text after the table."""
+    from structured_pdf_text.assemble.conservation import record_content_conservation
+    from structured_pdf_text.assemble.content import assemble_page_content
+    from structured_pdf_text.document import EvidenceRef, TextToken
+
+    def token(text: str, x0: float, x1: float, evidence: str) -> TextToken:
+        return TextToken(text, BBox(x0, 108.0, x1, 120.0), [EvidenceRef(SourceKind.OCR_PAGE, 0, evidence)], 0.9,
+                         text, evidence_id=evidence)
+
+    words = [token("003", 60, 80, "e1"), token("peças", 160, 200, "e2"), token("8", 260, 268, "e3")]
+    bar = token("|", 249, 251, "e-bar")
+    table = _table()
+    for cell in table.cells:
+        cell.tokens = [word for word in words if cell.bbox.x0 <= word.bbox.cx <= cell.bbox.x1
+                       and cell.bbox.y0 <= word.bbox.cy <= cell.bbox.y1]
+        cell.text = " ".join(word.text for word in cell.tokens)
+    line = _line([words[0], words[1], bar, words[2]], "ocr:0:60:108:268:120:003 peças | 8")
+    page = _page_with_table_and_ocr_line(table, line)
+
+    result = assemble_page_content(page)
+    blocks, summary, _records = record_content_conservation(page, list(result.blocks),
+                                                            canonical_line_order=result.canonical_line_order)
+
+    assert summary.fallback_lines == 0
+    loose = [block.text for block in blocks if block.kind.value != "table" and not block.suppressed]
+    assert not any("003" in text or text.strip() == "|" for text in loose), loose
+
+
+def test_a_bar_inside_a_cell_is_not_owned_by_the_table() -> None:
+    """Only a bar on a column rule is the table's drawing; a bar inside a cell
+    is text and keeps no table ownership by geometry."""
+    from structured_pdf_text.assemble.content import _table_token_claim_strength
+    from structured_pdf_text.document import EvidenceRef, TextToken
+
+    table = _table()
+    word = TextToken("x", BBox(60, 108, 70, 120), [EvidenceRef(SourceKind.OCR_PAGE, 0, "w")], 0.9, "x",
+                     evidence_id="w")
+    table.cells[0].tokens = [word]
+    on_rule = TextToken("|", BBox(149, 108, 151, 120), [EvidenceRef(SourceKind.OCR_PAGE, 0, "b1")], 0.9, "|",
+                        evidence_id="b1")
+    inside = TextToken("|", BBox(195, 108, 197, 120), [EvidenceRef(SourceKind.OCR_PAGE, 0, "b2")], 0.9, "|",
+                       evidence_id="b2")
+    assert _table_token_claim_strength(on_rule, table, 0) > 0
+    assert _table_token_claim_strength(inside, table, 0) == 0

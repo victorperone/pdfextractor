@@ -522,6 +522,17 @@ def drop_ruling_glyphs(tokens: list[Any], table: StructuredTable, *, strip_glued
                                   strip_glued=strip_glued)
 
 
+def is_ruling_glyph(token: Any, table: StructuredTable) -> bool:
+    """True for a token made only of bars on a column rule of *table*.
+
+    It is the glyph ``drop_ruling_glyphs`` drops: the table's own drawing,
+    read as text. The table owns it, so a source line whose other words
+    are all in its cells is accounted for by the table and is not
+    rendered again as loose text (V9 p49).
+    """
+    return bool(getattr(token, "text", "").strip()) and not drop_ruling_glyphs([token], table, strip_glued=False)
+
+
 def _without_ruling_glyphs(tokens: list[Any], boxes: list[BBox], *, strip_glued: bool = True) -> list[Any]:
     """``drop_ruling_glyphs`` against the column boundaries of these cell boxes."""
     if not boxes:
@@ -592,6 +603,11 @@ def detect_visual_grid(image: Any) -> VisualGrid | None:
         # threshold, and the search chains glyphs and compression noise into
         # "rules". Ruled pages measure at most 7 % here, text pages 19 %.
         return original
+    if not _flattening_moves_a_rule(image, flat_raster):
+        # The search would see the same rules again: no line-shaped run
+        # changes side of a rule threshold. An evenly lit raster pays only
+        # this comparison, not a second search (RUN 016: +18 % to +90 %).
+        return original
     flattened = _best_grid(flat_raster)
     if flattened is not None and (original is None
                                   or _robust_cell_count(flattened) > _robust_cell_count(original)):
@@ -601,9 +617,48 @@ def detect_visual_grid(image: Any) -> VisualGrid | None:
 
 # Dark rules are pixels below this gray level (``_axis_aligned_grid``).
 _RULE_THRESHOLD = 215
+# Light gray rules are searched again at this level (``_axis_aligned_grid``).
+_LIGHT_RULE_THRESHOLD = 235
 # Above this fraction of rule-dark pixels a flattened raster is not a
 # white field with rules and text on it, and it is not searched again.
 _MAX_FLATTENED_INK = 0.25
+
+
+def _flattening_moves_a_rule(image: Any, flat_raster: Any) -> bool:
+    """Whether flattening reveals or hides a line-shaped run at a rule threshold.
+
+    The grid search binarizes at the dark and light rule thresholds and keeps
+    horizontal and vertical runs at least as long as its structuring
+    elements. Flattening can change the grid only if the pixels that change
+    side of a threshold contain such a run: a rule darkened by a shadow, a
+    light rule on a tinted fill. Compression noise, text halos and an evenly
+    lit page change scattered pixels only, and the second search would
+    repeat the first.
+    """
+    import cv2
+    import numpy as np
+
+    array = np.asarray(image)
+    gray = cv2.cvtColor(array, cv2.COLOR_RGB2GRAY) if array.ndim == 3 else array
+    flat = np.asarray(flat_raster)
+    height, width = gray.shape[:2]
+    horizontal = cv2.getStructuringElement(cv2.MORPH_RECT, (_shortest_rule(width), 1))
+    vertical = cv2.getStructuringElement(cv2.MORPH_RECT, (1, _shortest_rule(height)))
+    for threshold in (_RULE_THRESHOLD, _LIGHT_RULE_THRESHOLD):
+        changed = ((gray < threshold) != (flat < threshold)).astype(np.uint8)
+        if (cv2.morphologyEx(changed, cv2.MORPH_OPEN, horizontal).any()
+                or cv2.morphologyEx(changed, cv2.MORPH_OPEN, vertical).any()):
+            return True
+    return False
+
+
+def _shortest_rule(side: int) -> int:
+    """The shortest run any grid search keeps as a rule along a side of *side* pixels.
+
+    ``_axis_aligned_grid_at_threshold`` opens with ``max(12, side // 24)`` and
+    ``_local_grid`` with ``max(16, side // 120)``.
+    """
+    return min(max(12, side // 24), max(16, side // 120))
 
 
 def _robust_cell_count(grid: VisualGrid) -> int:
@@ -696,7 +751,7 @@ def _local_grid(image: Any) -> VisualGrid | None:
         right, bottom = min(width, x+w+3), min(height, y+h+3)
         # This frame contains a connected line network. Thresholding its
         # light rules must not alter the pixels used later for span sampling.
-        local = np.where(gray[top:bottom, left:right] < 235, 0, 255).astype(np.uint8)
+        local = np.where(gray[top:bottom, left:right] < _LIGHT_RULE_THRESHOLD, 0, 255).astype(np.uint8)
         # A page frame can dominate the whole-image slope estimate. Measure
         # the already discovered local network independently before deciding
         # whether its missing separators are real merged cells.
@@ -726,9 +781,9 @@ def _axis_aligned_grid(image: Any) -> VisualGrid | None:
 
     candidate = _axis_aligned_grid_at_threshold(image, _RULE_THRESHOLD)
     array = np.asarray(image)
-    if not np.any((array > 215) & (array <= 235)):
+    if not np.any((array > _RULE_THRESHOLD) & (array <= _LIGHT_RULE_THRESHOLD)):
         return candidate
-    light = _axis_aligned_grid_at_threshold(image, 235)
+    light = _axis_aligned_grid_at_threshold(image, _LIGHT_RULE_THRESHOLD)
     if light is not None and (candidate is None or
             len(light.x_edges)*len(light.y_edges) > len(candidate.x_edges)*len(candidate.y_edges)):
         return light
