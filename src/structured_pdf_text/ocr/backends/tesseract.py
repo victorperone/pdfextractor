@@ -31,6 +31,13 @@ TESSERACT_OSD            Set to 1 to enable OSD pre-flight (PSM 0) before each p
                          Default: 0 (disabled). Enables page_orientation capability.
 TESSERACT_OSD_CONF_MIN   Minimum OSD orientation confidence to apply rotation
                          (default: 2.0). Values below this are treated as "no rotation".
+TESSERACT_ROTATION_RETRY Set to 0 to disable the quarter-turn retry of full-page
+                         reads with low mean word confidence (default: 1). A
+                         rotated read replaces the upright one only when it is
+                         clearly more confident; see ``_retry_quarter_turns``.
+TESSERACT_DESKEW         Set to 0 to disable the small-angle deskew of full-page
+                         reads whose Tesseract lines share a 1°–10° tilt
+                         (default: 1); see ``_deskew_page``.
 
 Named profiles
 --------------
@@ -53,6 +60,7 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -162,6 +170,17 @@ def _to_pil(image: object) -> object:
     return image  # assume already PIL
 
 
+# The temporary image handed to the CLI is lossless at any zlib level; level 1
+# keeps the decoded pixels (and the TSV) identical to Pillow's default level 6
+# while cutting the encode cost of a 288-DPI page from ~0.2-0.6 s to ~0.1-0.25 s
+# (measured on V3-V10 pages; the encode runs once per Tesseract call).
+_TEMP_PNG_COMPRESS_LEVEL = 1
+
+
+def _save_temp_png(pil: object, path: str) -> None:
+    pil.save(path, format="PNG", compress_level=_TEMP_PNG_COMPRESS_LEVEL)
+
+
 def _run_tesseract_tsv(
     image: object,
     lang: str,
@@ -197,7 +216,7 @@ def _run_tesseract_tsv(
     try:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
             tmp = f.name
-        pil.save(tmp, format="PNG")
+        _save_temp_png(pil, tmp)
         cmd = [
             executable, tmp, "stdout",
             "--oem", str(oem),
@@ -249,7 +268,7 @@ def _run_tesseract_osd(image: object, extra_flags: list[str], executable: str = 
     try:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
             tmp = f.name
-        pil.save(tmp, format="PNG")
+        _save_temp_png(pil, tmp)
         cmd = [
             executable, tmp, "stdout",
             "--psm", "0",
@@ -293,7 +312,15 @@ def _run_tesseract_osd(image: object, extra_flags: list[str], executable: str = 
 
 
 def _parse_tsv(tsv_text: str) -> list[dict]:
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
+    """Parse Tesseract TSV rows.
+
+    Tesseract never quotes TSV fields. With the csv module's default quoting a
+    recognized word starting with ``"`` opened a quoted field that swallowed
+    the following rows (tabs and newlines included) into one token text; the
+    post-processor then suppressed the whole block as a "coordinate dump",
+    deleting real content (V3 p96: 43 of 54 words; V4 p107: 9.6k characters).
+    """
+    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t", quoting=csv.QUOTE_NONE)
     return list(reader)
 
 
@@ -331,6 +358,478 @@ def _valid_word_row(
     return text, score, (left, top, right, bottom)
 
 
+# Quarter-turn retry (T3-P02). Upright pages are read with a high mean word
+# confidence (86–96 on the V3–V9 controls); pages scanned at 90°/180°/270°
+# fall to 31–51, degraded but upright scans stay around 63–65. Only reads
+# below the first threshold are retried, and a rotated read is kept only when
+# it is clearly better. Tesseract OSD was evaluated and rejected: wrong angle on
+# V4 p109, confident 270° on the already correct V6 p31.
+_ROTATION_RETRY_MAX_MEAN_CONF = 60.0
+_ROTATION_ACCEPT_MIN_MEAN_CONF = 70.0
+_ROTATION_ACCEPT_MIN_GAIN = 25.0
+_ROTATION_RETRY_MIN_WORDS = 3
+# Tesseract may also read a page turned by 90°/270° as vertical text lines,
+# with a high confidence (V4 p113/p114: all 50 lines vertical, mean 86).
+# Upright documents have horizontal lines, so a majority of vertical lines
+# (with at least this many words) triggers the retry as well.
+_VERTICAL_LINES_MIN_RATIO = 0.6
+# Cells of a table turned by 90°/270° hold one or two words per line, so the
+# line test above never sees them; Tesseract still reads such a crop with a
+# high confidence (V9 p20: 24 words, mean 95) but returns upright tokens and
+# the table grid comes out transposed. A word of at least this many letters
+# or digits laid out upright is wider than tall; when most such words are
+# taller than wide (by the ratio below), the read is treated as vertical too.
+_VERTICAL_WORD_MIN_CHARS = 3
+_VERTICAL_WORD_MIN_ASPECT = 1.2
+
+
+# Small-angle deskew (T3-P18). Tesseract recognizes skewed scans word by
+# word, but its page segmentation degrades: on 4°–5° scans whole lines are
+# lost (V10 p48: 353 words upright, 728 after deskew; V4 p107 at 2.5°: 358 ->
+# 838) and lines of neighbouring columns merge (V10 p18: 34 -> 13 lines across
+# columns). The tilt is measured on the engine's own lines.
+_DESKEW_MIN_DEGREES = 1.0
+_DESKEW_MAX_DEGREES = 10.0
+_DESKEW_MIN_LINES = 3
+_DESKEW_MIN_LINE_WORDS = 4
+# The deskewed read is kept unless it is clearly worse: a skewed read splits
+# words into fragments, so word counts favour it (V10 p25: 859 "words" at
+# mean confidence 90.7 upright). The measured tilt already justifies the
+# re-read; it must not lose confidence nor recognized characters.
+_DESKEW_MAX_CONFIDENCE_LOSS = 1.0
+_DESKEW_MIN_CHAR_RATIO = 0.9
+# A skewed read can also miss whole blocks: its page segmentation stops early
+# and the deskewed read finds the rest (V11 p71: 109 words upright, 295
+# deskewed). The missing blocks are the harder ones, so the more complete read
+# has the lower mean confidence even when it reads the shared words better
+# (90.88 against 90.11 on the 100 words both reads hold); comparing means over
+# different word sets rejects it. The deskewed read is therefore also kept
+# when, on comparable evidence, it is more complete and not worse:
+# - it reads at least _DESKEW_MIN_COVERAGE_GAIN more characters, as words in
+#   places where the upright read has none;
+# - on the words both reads hold (mutual best overlap in page coordinates, at
+#   least _DESKEW_MIN_SHARED_WORDS of them) it loses at most
+#   _DESKEW_MAX_CONFIDENCE_LOSS of mean confidence;
+# - it keeps _DESKEW_MIN_CHAR_RATIO of the upright characters in place;
+# - its additional words are confidently read (mean of at least
+#   _ROTATION_ACCEPT_MIN_MEAN_CONF): noise recognized as text stays below it;
+# - the two reads do not disagree on most of the numbers they share
+#   (_DESKEW_MAX_NUMBER_DISAGREEMENT), where confidence cannot tell which
+#   one is right.
+_DESKEW_MIN_COVERAGE_GAIN = 0.25
+_DESKEW_MIN_SHARED_WORDS = 20
+_DESKEW_MAX_NUMBER_DISAGREEMENT = 0.5
+_DESKEW_MIN_COVERED_FRACTION = 0.5
+
+
+def _tsv_line_slope(tsv_text: str) -> float | None:
+    """Shared tilt (dy/dx, image y down) of Tesseract text lines, or None.
+
+    Each line with at least ``_DESKEW_MIN_LINE_WORDS`` words spanning six
+    word heights gives a least-squares slope of its word centers; the median
+    is returned when at least ``_DESKEW_MIN_LINES`` lines agree (same
+    agreement rule as ``reconstruct._dominant_slope``).
+    """
+    lines: dict[tuple[str, ...], list[tuple[float, float, float]]] = {}
+    for row in _parse_tsv(tsv_text):
+        if row.get("level") != "5" or not (row.get("text") or "").strip():
+            continue
+        try:
+            left, top = float(row["left"]), float(row["top"])
+            width, height = float(row["width"]), float(row["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        key = tuple(row.get(name) or "" for name in ("page_num", "block_num", "par_num", "line_num"))
+        lines.setdefault(key, []).append((left + width / 2.0, top + height / 2.0, height))
+    slopes = []
+    for points in lines.values():
+        if len(points) < _DESKEW_MIN_LINE_WORDS:
+            continue
+        xs = [x for x, _, _ in points]
+        ys = [y for _, y, _ in points]
+        heights = sorted(h for _, _, h in points)
+        if max(xs) - min(xs) < 6.0 * max(heights[len(heights) // 2], 1.0):
+            continue
+        mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
+        spread_x = sum((x - mean_x) ** 2 for x in xs)
+        if spread_x > 0:
+            slopes.append(sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / spread_x)
+    if len(slopes) < _DESKEW_MIN_LINES:
+        return None
+    slopes.sort()
+    middle = slopes[len(slopes) // 2]
+    deviations = sorted(abs(value - middle) for value in slopes)
+    if deviations[len(deviations) // 2] > max(0.004, abs(middle) * 0.35):
+        return None
+    return middle
+
+
+def _compare_reads(upright: str, deskewed: str) -> dict:
+    """Evidence comparing two reads of one page, both in page coordinates.
+
+    Shared words are mutual best overlaps (IoU ≥ ``_SAME_WORD_MIN_IOU``);
+    confidence is compared on them only. A word of one read is covered when a
+    word of the other read overlaps ``_DESKEW_MIN_COVERED_FRACTION`` of its
+    box; uncovered deskewed words are the additional text.
+    """
+    def words(tsv_text: str) -> list[tuple[str, float, BBox]]:
+        found = []
+        for row in _parse_tsv(tsv_text):
+            parsed = _valid_word_row(row)
+            if parsed is not None:
+                found.append((parsed[0], parsed[1], BBox(*parsed[2])))
+        return found
+
+    def best(box: BBox, pool: list[tuple[str, float, BBox]]) -> int | None:
+        scored = [(box.iou(item[2]), position) for position, item in enumerate(pool)]
+        if not scored:
+            return None
+        score, position = max(scored)
+        return position if score >= _SAME_WORD_MIN_IOU else None
+
+    def covered(box: BBox, pool: list[tuple[str, float, BBox]]) -> bool:
+        for _, _, other in pool:
+            overlap = box.intersection(other)
+            if overlap is not None and box.area > 0 and overlap.area >= _DESKEW_MIN_COVERED_FRACTION * box.area:
+                return True
+        return False
+
+    def mean(values: list[float]) -> float:
+        return sum(values) / len(values) if values else 0.0
+
+    first, second = words(upright), words(deskewed)
+    shared = []
+    for index, (_, _, box) in enumerate(first):
+        partner = best(box, second)
+        if partner is not None and best(second[partner][2], first) == index:
+            shared.append((first[index], second[partner]))
+    numbers = [(a[0], b[0]) for a, b in shared if any(character.isdigit() for character in a[0] + b[0])]
+    first_chars = sum(len(text) for text, _, _ in first)
+    kept = sum(len(text) for text, _, box in first if covered(box, second))
+    extra = [word for word in second if not covered(word[2], first)]
+    return {
+        "upright_words": len(first), "deskewed_words": len(second),
+        "upright_chars": first_chars, "deskewed_chars": sum(len(text) for text, _, _ in second),
+        "upright_confidence": round(mean([conf for _, conf, _ in first]), 2),
+        "deskewed_confidence": round(mean([conf for _, conf, _ in second]), 2),
+        "shared_words": len(shared),
+        "shared_upright_confidence": round(mean([a[1] for a, _ in shared]), 2),
+        "shared_deskewed_confidence": round(mean([b[1] for _, b in shared]), 2),
+        "upright_kept_ratio": round(kept / first_chars, 4) if first_chars else 1.0,
+        "additional_chars": sum(len(text) for text, _, _ in extra),
+        "additional_confidence": round(mean([conf for _, conf, _ in extra]), 2),
+        "shared_numbers": len(numbers),
+        "shared_numbers_differing": sum(a != b for a, b in numbers),
+    }
+
+
+def _deskewed_read_is_more_complete(evidence: dict) -> bool:
+    """Whether the deskewed read adds substantial text without being worse (T3-P44)."""
+    numbers = evidence["shared_numbers"]
+    return (
+        evidence["upright_chars"] > 0
+        and evidence["additional_chars"] >= _DESKEW_MIN_COVERAGE_GAIN * evidence["upright_chars"]
+        and evidence["shared_words"] >= _DESKEW_MIN_SHARED_WORDS
+        and evidence["shared_deskewed_confidence"]
+        >= evidence["shared_upright_confidence"] - _DESKEW_MAX_CONFIDENCE_LOSS
+        and evidence["upright_kept_ratio"] >= _DESKEW_MIN_CHAR_RATIO
+        and evidence["additional_confidence"] >= _ROTATION_ACCEPT_MIN_MEAN_CONF
+        and (not numbers or evidence["shared_numbers_differing"] <= _DESKEW_MAX_NUMBER_DISAGREEMENT * numbers)
+    )
+
+
+def _tsv_recognized_chars(tsv_text: str) -> int:
+    """Number of non-space characters in the recognized words."""
+    return sum(
+        len("".join((row.get("text") or "").split()))
+        for row in _parse_tsv(tsv_text)
+        if row.get("level") == "5"
+    )
+
+
+def _unrotate_tsv(
+    tsv_text: str,
+    angle_degrees: float,
+    rotated_size: tuple[int, int],
+    original_size: tuple[int, int],
+) -> str:
+    """Map TSV boxes read on ``image.rotate(angle_degrees, expand=True)`` back.
+
+    PIL turns the image counterclockwise about its center and enlarges the
+    canvas. Every box becomes the axis-aligned bounds of its four corners in
+    the original image; all other fields (text, ids, confidence) are kept.
+    """
+    theta = math.radians(angle_degrees)
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    rotated_cx, rotated_cy = rotated_size[0] / 2.0, rotated_size[1] / 2.0
+    original_cx, original_cy = original_size[0] / 2.0, original_size[1] / 2.0
+
+    def back(x: float, y: float) -> tuple[float, float]:
+        dx, dy = x - rotated_cx, y - rotated_cy
+        return original_cx + dx * cos_t - dy * sin_t, original_cy + dx * sin_t + dy * cos_t
+
+    lines = tsv_text.split("\n")
+    if not lines:
+        return tsv_text
+    header = lines[0].split("\t")
+    try:
+        columns = [header.index(name) for name in ("left", "top", "width", "height")]
+    except ValueError:
+        return tsv_text
+    output = [lines[0]]
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) < len(header):
+            output.append(line)
+            continue
+        try:
+            left, top, width, height = (float(fields[index]) for index in columns)
+        except ValueError:
+            output.append(line)
+            continue
+        corners = [back(x, y) for x, y in ((left, top), (left + width, top),
+                                            (left + width, top + height), (left, top + height))]
+        x0, y0 = min(x for x, _ in corners), min(y for _, y in corners)
+        x1, y1 = max(x for x, _ in corners), max(y for _, y in corners)
+        for index, value in zip(columns, (x0, y0, x1 - x0, y1 - y0)):
+            fields[index] = f"{value:.2f}"
+        output.append("\t".join(fields))
+    return "\n".join(output)
+
+
+def _tsv_vertical_line_ratio(tsv_text: str) -> float:
+    """Fraction of Tesseract text lines (3+ words) laid out top to bottom."""
+    lines: dict[tuple[str, ...], list[tuple[float, float]]] = {}
+    for row in _parse_tsv(tsv_text):
+        if row.get("level") != "5" or not (row.get("text") or "").strip():
+            continue
+        try:
+            center = (float(row["left"]) + float(row["width"]) / 2.0,
+                      float(row["top"]) + float(row["height"]) / 2.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        key = tuple(row.get(name) or "" for name in ("page_num", "block_num", "par_num", "line_num"))
+        lines.setdefault(key, []).append(center)
+    shaped = [centers for centers in lines.values() if len(centers) >= 3]
+    if not shaped:
+        return 0.0
+    vertical = sum(
+        (max(y for _, y in centers) - min(y for _, y in centers))
+        > (max(x for x, _ in centers) - min(x for x, _ in centers))
+        for centers in shaped
+    )
+    return vertical / len(shaped)
+
+
+def _tsv_vertical_word_ratio(tsv_text: str) -> tuple[int, float]:
+    """Words with ``_VERTICAL_WORD_MIN_CHARS``+ alphanumerics and their vertical share.
+
+    A word is vertical when its box is ``_VERTICAL_WORD_MIN_ASPECT`` times
+    taller than wide, which upright text of that length never is.
+    """
+    shaped = vertical = 0
+    for row in _parse_tsv(tsv_text):
+        if row.get("level") != "5":
+            continue
+        text = (row.get("text") or "").strip()
+        if sum(character.isalnum() for character in text) < _VERTICAL_WORD_MIN_CHARS:
+            continue
+        try:
+            width, height = float(row["width"]), float(row["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(width) and math.isfinite(height)) or width <= 0 or height <= 0:
+            continue
+        shaped += 1
+        vertical += height >= _VERTICAL_WORD_MIN_ASPECT * width
+    return shaped, (vertical / shaped if shaped else 0.0)
+
+
+def _tsv_reads_vertically(tsv_text: str) -> bool:
+    """Whether Tesseract laid most lines, or most words, out top to bottom."""
+    if _tsv_vertical_line_ratio(tsv_text) >= _VERTICAL_LINES_MIN_RATIO:
+        return True
+    shaped, ratio = _tsv_vertical_word_ratio(tsv_text)
+    return shaped >= _ROTATION_RETRY_MIN_WORDS and ratio >= _VERTICAL_LINES_MIN_RATIO
+
+
+# Reading orientation and recognised text can come from different reads of the
+# same crop (T3-P32). Tesseract reads a turned table both as horizontal words
+# in the right orientation and as vertical words in another one, sometimes
+# recognising short cells better in the vertical read (V9 p55: "01"/"02"/"03"
+# at 92 vertical vs "oi"/"="/"pm" at 84 horizontal). The vertical read replaces
+# the text of the horizontal one only when it is clearly more confident and
+# its words sit on the same page positions.
+_VERTICAL_TEXT_MIN_GAIN = 5.0
+_SAME_WORD_MIN_IOU = 0.3
+_SAME_WORDS_MIN_RATIO = 0.6
+
+
+def _quarter_turn_point(x: float, y: float, rotation: int, width: int, height: int,
+                        *, to_original: bool) -> tuple[float, float]:
+    """Map a point between an upright image of ``width`` × ``height`` and its
+    copy turned clockwise by ``rotation`` (``PIL.Image.rotate(-rotation, expand=True)``).
+
+    Same convention as ``_map_rotated_tokens_to_original``.
+    """
+    rotation %= 360
+    if to_original:
+        if rotation == 90:
+            return y, height - x
+        if rotation == 180:
+            return width - x, height - y
+        if rotation == 270:
+            return width - y, x
+        return x, y
+    if rotation == 90:
+        return height - y, x
+    if rotation == 180:
+        return width - x, height - y
+    if rotation == 270:
+        return y, width - x
+    return x, y
+
+
+def _retarget_tsv(tsv_text: str, source: int, target: int, size: tuple[int, int]) -> str:
+    """Move TSV boxes read on the image turned by ``source`` to the one turned by ``target``."""
+    width, height = size
+    lines = tsv_text.split("\n")
+    header = lines[0].split("\t") if lines else []
+    try:
+        columns = [header.index(name) for name in ("left", "top", "width", "height")]
+    except ValueError:
+        return tsv_text
+    output = [lines[0]]
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) < len(header):
+            output.append(line)
+            continue
+        try:
+            left, top, box_width, box_height = (float(fields[index]) for index in columns)
+        except ValueError:
+            output.append(line)
+            continue
+        corners = []
+        for x, y in ((left, top), (left + box_width, top + box_height)):
+            x, y = _quarter_turn_point(x, y, source, width, height, to_original=True)
+            corners.append(_quarter_turn_point(x, y, target, width, height, to_original=False))
+        x0, y0 = min(x for x, _ in corners), min(y for _, y in corners)
+        x1, y1 = max(x for x, _ in corners), max(y for _, y in corners)
+        for index, value in zip(columns, (x0, y0, x1 - x0, y1 - y0)):
+            fields[index] = f"{value:.2f}"
+        output.append("\t".join(fields))
+    return "\n".join(output)
+
+
+def _tsv_word_boxes(tsv_text: str) -> list[BBox]:
+    boxes = []
+    for row in _parse_tsv(tsv_text):
+        parsed = _valid_word_row(row)
+        if parsed is not None:
+            boxes.append(BBox(*parsed[2]))
+    return boxes
+
+
+def _same_word_ratio(first: list[BBox], second: list[BBox]) -> float:
+    """Share of *first* words overlapping a word of *second* (IoU ≥ ``_SAME_WORD_MIN_IOU``)."""
+    if not first:
+        return 0.0
+    return sum(any(box.iou(other) >= _SAME_WORD_MIN_IOU for other in second) for box in first) / len(first)
+
+
+def _vertical_reading_in_frame(reads: dict[int, str], rotation: int, chosen: str,
+                               size: tuple[int, int]) -> str:
+    """*chosen* with word texts recognised better by a vertical read of the crop.
+
+    *chosen* is the horizontal read accepted at *rotation*; it fixes the
+    reading orientation and keeps its own segmentation (boxes, lines,
+    blocks). Another read whose words are vertical qualifies when its mean
+    confidence is at least ``_VERTICAL_TEXT_MIN_GAIN`` higher and both reads
+    hold the same words on the same positions (each way,
+    ``_SAME_WORDS_MIN_RATIO`` of the words overlap). Its boxes are moved to
+    the frame of *rotation*; each chosen word then takes the text and
+    confidence of the vertical word it pairs with (mutual best overlap) when
+    that one is more confident. Unpaired words stay as read, and no word is
+    added: a vertical read groups a turned table by rows, which would pull
+    cells outside a partial grid into it and lose them.
+    """
+    _, chosen_confidence = _tsv_word_confidence(chosen)
+    chosen_boxes = _tsv_word_boxes(chosen)
+    best: tuple[float, str] | None = None
+    for source, tsv_text in reads.items():
+        if source == rotation or not _tsv_reads_vertically(tsv_text):
+            continue
+        count, confidence = _tsv_word_confidence(tsv_text)
+        if count < _ROTATION_RETRY_MIN_WORDS or confidence < chosen_confidence + _VERTICAL_TEXT_MIN_GAIN:
+            continue
+        moved = _retarget_tsv(tsv_text, source, rotation, size)
+        boxes = _tsv_word_boxes(moved)
+        if (_same_word_ratio(boxes, chosen_boxes) < _SAME_WORDS_MIN_RATIO
+                or _same_word_ratio(chosen_boxes, boxes) < _SAME_WORDS_MIN_RATIO):
+            continue
+        if best is None or confidence > best[0]:
+            best = (confidence, moved)
+    return _adopt_better_word_texts(chosen, best[1]) if best is not None else chosen
+
+
+def _adopt_better_word_texts(chosen: str, other: str) -> str:
+    """Rows of *chosen* whose word pairs with a more confident word of *other*.
+
+    Pairs are mutual best overlaps (IoU ≥ ``_SAME_WORD_MIN_IOU``) between
+    word boxes of the two TSVs, both in the same frame. Only ``text`` and
+    ``conf`` change; geometry and line identities stay those of *chosen*.
+    """
+    def words(tsv_text: str) -> list[tuple[int, BBox, float, str]]:
+        rows = tsv_text.split("\n")
+        names = rows[0].split("\t")
+        found = []
+        for index, line in enumerate(rows[1:], start=1):
+            parsed = _valid_word_row(dict(zip(names, line.split("\t"))))
+            if parsed is not None:
+                found.append((index, BBox(*parsed[2]), parsed[1], parsed[0]))
+        return found
+
+    mine, theirs = words(chosen), words(other)
+    if not mine or not theirs:
+        return chosen
+
+    def best_match(box: BBox, pool):
+        scored = [(box.iou(item[1]), position) for position, item in enumerate(pool)]
+        score, position = max(scored)
+        return position if score >= _SAME_WORD_MIN_IOU else None
+
+    lines = chosen.split("\n")
+    header = lines[0].split("\t")
+    text_column, conf_column = header.index("text"), header.index("conf")
+    for position, (index, box, confidence, _text) in enumerate(mine):
+        partner = best_match(box, theirs)
+        if partner is None or best_match(theirs[partner][1], mine) != position:
+            continue
+        _, _, other_confidence, other_text = theirs[partner]
+        if other_confidence <= confidence:
+            continue
+        fields = lines[index].split("\t")
+        fields[text_column], fields[conf_column] = other_text, f"{other_confidence:g}"
+        lines[index] = "\t".join(fields)
+    return "\n".join(lines)
+
+
+def _tsv_word_confidence(tsv_text: str) -> tuple[int, float]:
+    """Number of recognized words and their mean confidence (0–100)."""
+    confidences = []
+    for row in _parse_tsv(tsv_text):
+        if row.get("level") != "5" or not (row.get("text") or "").strip():
+            continue
+        try:
+            confidence = float(row["conf"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(confidence) and 0.0 <= confidence <= 100.0:
+            confidences.append(confidence)
+    return len(confidences), (sum(confidences) / len(confidences) if confidences else 0.0)
+
+
 def _tsv_to_ocr_tokens(
     rows: list[dict],
     source_engine: str,
@@ -362,12 +861,33 @@ def _tsv_to_ocr_tokens(
     return tokens
 
 
+def _tsv_line_id(row: dict, scope: str) -> str | None:
+    """Tesseract's own text-line identity for one word row, unique per call.
+
+    Page segmentation (PSM 3) separates columns into blocks before building
+    lines, so words sharing ``block/par/line`` belong to one visual line of
+    one text flow. Numbers restart in every call, hence the call scope.
+    """
+    try:
+        parts = [int(row[key]) for key in ("page_num", "block_num", "par_num", "line_num")]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return scope + ":" + ":".join(str(part) for part in parts)
+
+
 def _tsv_to_pipeline_tokens(
     rows: list[dict], page_index: int, language: str,
     offset_x: float = 0.0, offset_y: float = 0.0,
     conf_min: float = 0.0,
     source: "SourceKind" = SourceKind.OCR_PAGE,
+    layout_scope: str | None = None,
 ) -> list[OcrToken]:
+    """Convert TSV word rows to pipeline tokens.
+
+    With ``layout_scope`` each token also carries Tesseract's line identity
+    (``OcrToken.layout_line_id``), used by line reconstruction to keep
+    columns of running text apart (T3-P10) and skewed lines whole (T3-P18).
+    """
     tokens = []
     for row in rows:
         parsed = _valid_word_row(row, offset_x, offset_y, conf_min=conf_min)
@@ -384,6 +904,7 @@ def _tsv_to_pipeline_tokens(
             confidence=score / 100.0,
             language=language,
             source=source,
+            layout_line_id=_tsv_line_id(row, layout_scope) if layout_scope is not None else None,
         ))
     return tokens
 
@@ -436,6 +957,8 @@ class TesseractBackend:
         # Disabled by default; enable with TESSERACT_OSD=1.
         self._osd_enabled: bool = env_bool("TESSERACT_OSD", False)
         self._osd_conf_min: float = env_float("TESSERACT_OSD_CONF_MIN", 2.0, minimum=0.0)
+        self._rotation_retry: bool = env_bool("TESSERACT_ROTATION_RETRY", True)
+        self._deskew: bool = env_bool("TESSERACT_DESKEW", True)
 
         info = _tesseract_info(self._tesseract_cmd, self._extra_flags)
         self._version = info["version"]
@@ -467,7 +990,92 @@ class TesseractBackend:
             if osd is not None and osd["confidence"] >= self._osd_conf_min and osd["rotate"] != 0:
                 pil = pil.rotate(-osd["rotate"], expand=True)
                 osd_rotation = int(osd["rotate"]) % 360
-        tsv = _run_tesseract_tsv(
+        tsv = self._read_tsv(pil, dpi)
+        if not osd_rotation and getattr(self, "_rotation_retry", False):
+            tsv, osd_rotation = self._retry_quarter_turns(pil, dpi, tsv)
+        if not osd_rotation and getattr(self, "_deskew", False):
+            tsv = self._deskew_page(pil, dpi, tsv)
+        return tsv, osd_rotation, original_width, original_height
+
+    def _deskew_page(self, pil: object, dpi: int, tsv: str) -> str:
+        """Re-read a page whose Tesseract lines share a small tilt (T3-P18).
+
+        The image is turned by the measured angle (between
+        ``_DESKEW_MIN_DEGREES`` and ``_DESKEW_MAX_DEGREES``) and read again.
+        The deskewed read replaces the upright one unless its mean confidence
+        drops by more than ``_DESKEW_MAX_CONFIDENCE_LOSS`` or it recognizes
+        fewer than ``_DESKEW_MIN_CHAR_RATIO`` of the upright characters; its
+        boxes are mapped back to the original image, so callers keep page
+        coordinates. A deskewed read rejected by these means is still kept when
+        it is more complete on comparable evidence
+        (``_deskewed_read_is_more_complete``, T3-P44). Every decision is
+        recorded for the page diagnostics.
+        """
+        slope = _tsv_line_slope(tsv)
+        if slope is None:
+            return tsv
+        angle = math.degrees(math.atan(slope))
+        if not _DESKEW_MIN_DEGREES <= abs(angle) <= _DESKEW_MAX_DEGREES:
+            return tsv
+        from PIL import Image
+
+        rotated = pil.rotate(angle, resample=Image.BICUBIC, expand=True, fillcolor="white")
+        candidate = self._read_tsv(rotated, dpi)
+        unrotated = _unrotate_tsv(candidate, angle, rotated.size, pil.size)
+        words, confidence = _tsv_word_confidence(tsv)
+        candidate_words, candidate_confidence = _tsv_word_confidence(candidate)
+        chars, candidate_chars = _tsv_recognized_chars(tsv), _tsv_recognized_chars(candidate)
+        if not (candidate_confidence < confidence - _DESKEW_MAX_CONFIDENCE_LOSS
+                or candidate_chars < _DESKEW_MIN_CHAR_RATIO * chars):
+            decision = "deskewed"
+            evidence = {
+                "upright_words": words, "deskewed_words": candidate_words,
+                "upright_chars": chars, "deskewed_chars": candidate_chars,
+                "upright_confidence": round(confidence, 2), "deskewed_confidence": round(candidate_confidence, 2),
+            }
+        else:
+            # Word-level comparison only where the means reject the re-read.
+            evidence = _compare_reads(tsv, unrotated)
+            decision = "deskewed_more_complete" if _deskewed_read_is_more_complete(evidence) else "upright"
+        self._record_deskew_decision({
+            "angle": round(angle, 2), "image_size": list(pil.size), "decision": decision, **evidence,
+        })
+        return tsv if decision == "upright" else unrotated
+
+    def _record_deskew_decision(self, entry: dict) -> None:
+        decisions = getattr(self, "_deskew_decisions", None)
+        if decisions is None:
+            decisions = self._deskew_decisions = []
+        decisions.append(entry)
+
+    def reset_page_diagnostics(self) -> None:
+        self._deskew_decisions = []
+
+    def consume_page_diagnostics(self) -> dict:
+        """Deskew decisions of the page (T3-P44), then reset.
+
+        ``tesseract_more_complete_read_discarded`` flags a kept upright read
+        while the deskewed one held at least ``_DESKEW_MIN_COVERAGE_GAIN`` more
+        text, confidently read (mean of at least
+        ``_ROTATION_ACCEPT_MIN_MEAN_CONF``): content the engine recognized and
+        the page does not carry. Additional noise does not raise it.
+        """
+        decisions = list(getattr(self, "_deskew_decisions", None) or [])
+        self.reset_page_diagnostics()
+        if not decisions:
+            return {}
+        return {
+            "tesseract_deskew_decisions": decisions,
+            "tesseract_more_complete_read_discarded": any(
+                entry["decision"] == "upright" and entry["upright_chars"] > 0
+                and entry.get("additional_chars", 0) >= _DESKEW_MIN_COVERAGE_GAIN * entry["upright_chars"]
+                and entry.get("additional_confidence", 0.0) >= _ROTATION_ACCEPT_MIN_MEAN_CONF
+                for entry in decisions
+            ),
+        }
+
+    def _read_tsv(self, pil: object, dpi: int) -> str:
+        return _run_tesseract_tsv(
             pil, self._tess_lang, self._psm, self._oem,
             dpi=dpi,
             extra_flags=self._extra_flags,
@@ -476,7 +1084,56 @@ class TesseractBackend:
             num_threads=self._config.num_threads,
             process_callback=self._track_process,
         )
-        return tsv, osd_rotation, original_width, original_height
+
+    def _retry_quarter_turns(self, pil: object, dpi: int, tsv: str) -> tuple[str, int]:
+        """Re-read a low-confidence page at 90°/180°/270° (T3-P02).
+
+        Returns the TSV to use and the clockwise rotation applied to obtain
+        it (0 keeps the upright read). A read with at least
+        ``_ROTATION_RETRY_MIN_WORDS`` words is retried when its mean
+        confidence is below ``_ROTATION_RETRY_MAX_MEAN_CONF`` or when most of
+        its lines are vertical. A rotated read must have horizontal lines and
+        a mean confidence of at least ``_ROTATION_ACCEPT_MIN_MEAN_CONF``; for a
+        low-confidence upright read it must also gain
+        ``_ROTATION_ACCEPT_MIN_GAIN`` points.
+
+        Tesseract also reads vertical text with a high confidence, in any of
+        the four orientations. A confident read whose words are mostly
+        vertical (a table turned by 90°/270°, T3-P32) is retried as well, and
+        only a rotated read with horizontal words replaces it. Among accepted
+        rotated reads, one with horizontal words is preferred, since only it
+        gives the tokens their reading orientation.
+        """
+        words, upright = _tsv_word_confidence(tsv)
+        vertical_lines = _tsv_vertical_line_ratio(tsv) >= _VERTICAL_LINES_MIN_RATIO
+        vertical = _tsv_reads_vertically(tsv)
+        if words < _ROTATION_RETRY_MIN_WORDS or (upright >= _ROTATION_RETRY_MAX_MEAN_CONF and not vertical):
+            return tsv, 0
+        reads: dict[int, str] = {0: tsv}
+        best: tuple[bool, float, int, str] | None = None
+        for rotation in (90, 180, 270):
+            candidate = self._read_tsv(pil.rotate(-rotation, expand=True), dpi)
+            reads[rotation] = candidate
+            count, confidence = _tsv_word_confidence(candidate)
+            if count < _ROTATION_RETRY_MIN_WORDS or _tsv_vertical_line_ratio(candidate) >= _VERTICAL_LINES_MIN_RATIO:
+                continue
+            if confidence < _ROTATION_ACCEPT_MIN_MEAN_CONF:
+                continue
+            horizontal = not _tsv_reads_vertically(candidate)
+            if best is None or (horizontal, confidence) > best[:2]:
+                best = (horizontal, confidence, rotation, candidate)
+        if best is None:
+            return tsv, 0
+        horizontal, confidence, rotation, candidate = best
+        if vertical and not vertical_lines and upright >= _ROTATION_RETRY_MAX_MEAN_CONF and not horizontal:
+            # Retried only because of vertical words: a reading that is
+            # vertical again carries no orientation evidence.
+            return tsv, 0
+        if vertical or confidence - upright >= _ROTATION_ACCEPT_MIN_GAIN:
+            if horizontal:
+                candidate = _vertical_reading_in_frame(reads, rotation, candidate, pil.size)
+            return candidate, rotation
+        return tsv, 0
 
     def _track_process(self, process):
         with self._process_lock:
@@ -532,6 +1189,8 @@ class TesseractBackend:
                 "effective_threads": max(1, os.cpu_count() or 1) if self._config.num_threads == 0 else self._config.num_threads,
                 "active_page_orientation": self._osd_enabled,
                 "osd_conf_min": self._osd_conf_min if self._osd_enabled else None,
+                "rotation_retry": getattr(self, "_rotation_retry", False),
+                "deskew": getattr(self, "_deskew", False),
             },
         )
 
@@ -629,9 +1288,15 @@ class TesseractBackend:
         tokens = _tsv_to_pipeline_tokens(
             _parse_tsv(tsv), page_index, self._language,
             conf_min=self._conf_min,
+            layout_scope=uuid.uuid4().hex,
         )
         if osd_rotation:
             tokens = _map_rotated_tokens_to_original(tokens, osd_rotation, original_width, original_height)
+            # Same convention as EasyOCR: a clockwise raster correction gives
+            # tokens the inverse orientation, so line reconstruction groups and
+            # orders them in the upright reading frame.
+            from dataclasses import replace
+            tokens = [replace(token, rotation=(-osd_rotation) % 360) for token in tokens]
         from structured_pdf_text.ocr.coordinates import map_tokens_to_page
         return map_tokens_to_page(tokens, page_bbox, original_width, original_height, page_rotation)
 
@@ -667,6 +1332,7 @@ class TesseractBackend:
             offset_x=float(cx0), offset_y=float(cy0),
             conf_min=self._conf_min,
             source=SourceKind.OCR_REGION,
+            layout_scope=uuid.uuid4().hex,
         )
         from structured_pdf_text.ocr.coordinates import map_tokens_to_page
         return map_tokens_to_page(tokens, page_bbox, width, height)
@@ -692,6 +1358,7 @@ class TesseractBackend:
         tokens = _tsv_to_pipeline_tokens(
             _parse_tsv(tsv), page_index, self._language,
             conf_min=self._conf_min, source=SourceKind.OCR_REGION,
+            layout_scope=uuid.uuid4().hex,
         )
         from structured_pdf_text.ocr.coordinates import map_tokens_to_page
         return map_tokens_to_page(tokens, page_bbox, width, height)

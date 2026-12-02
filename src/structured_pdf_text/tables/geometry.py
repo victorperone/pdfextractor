@@ -69,6 +69,9 @@ def detect_path_table_candidates(
         if path.bbox is not None and not _is_page_background(path.bbox, page.bbox)
     ]
 
+    images = [image.bbox for image in page.objects.images if image.bbox is not None]
+    candidates = _rectangle_cell_candidates(paths, page.bbox, images)
+
     horizontal = [
         p for p in paths
         if p.height <= 4.0 and p.width >= page.bbox.width * 0.20
@@ -81,13 +84,10 @@ def detect_path_table_candidates(
     ]
 
     if len(horizontal) < 2 or len(vertical) < 2:
-        return []
+        return _deduplicate_candidates(candidates)
 
-    all_segments = horizontal + vertical
     components = _connected_components(horizontal, vertical)
 
-    candidates: list[TableGeometryCandidate] = []
-    images = [image.bbox for image in page.objects.images if image.bbox is not None]
     for h_segs, v_segs in components:
         if len(h_segs) < 2 or len(v_segs) < 2:
             continue
@@ -109,6 +109,87 @@ def detect_path_table_candidates(
         )
 
     return _deduplicate_candidates(candidates)
+
+
+# ---------------------------------------------------------------------------
+# Rectangle-cell tables
+# ---------------------------------------------------------------------------
+
+# A path narrower than this on both axes is a rule, handled as a segment above.
+_MIN_CELL_SIDE = 4.0
+# Neighbouring stroked cells overlap by about the stroke width; an inner fill
+# lies about that far inside its cell outline.
+_CELL_EDGE_TOLERANCE = 3.0
+
+
+def _rectangle_cell_candidates(paths: list[BBox], page_bbox: BBox, images: list[BBox]) -> list[TableGeometryCandidate]:
+    """One candidate per grid of cell rectangles (one stroked box per cell).
+
+    Some producers draw a table as one rectangle per cell instead of rules;
+    PDFium then reports rectangles, not segments. Two rectangles belong to the
+    same table when they share an edge (neighbouring cells) or when one is the
+    other's fill (same outline within the stroke width). A frame around the
+    table, a callout box or a column of check boxes shares no edge with the
+    cells, so it neither joins nor forms a table. A component is accepted only
+    when its rectangles tile a grid of at least two rows and two columns, by
+    the same occupancy rule the detector applies to rectangular grids.
+    """
+    rects = [p for p in paths if p.width > _MIN_CELL_SIDE and p.height > _MIN_CELL_SIDE]
+    if len(rects) < 4:
+        return []
+    parent = list(range(len(rects)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(rects)):
+        for j in range(i + 1, len(rects)):
+            if _cells_adjacent(rects[i], rects[j]):
+                parent[find(i)] = find(j)
+    components: dict[int, list[BBox]] = {}
+    for i, rect in enumerate(rects):
+        components.setdefault(find(i), []).append(rect)
+
+    from structured_pdf_text.tables.detector import _detect_rectangular_grid
+
+    candidates = []
+    for component in components.values():
+        grid = _detect_rectangular_grid(component, page_bbox, page_bbox.height)
+        if grid is None or len(grid.x_edges) < 3 or len(grid.y_edges) < 3:
+            continue
+        if any(grid.bbox.overlap_ratio(image) >= 0.30 for image in images):
+            # Cell boxes around a raster table: the visual table path owns it.
+            continue
+        candidates.append(TableGeometryCandidate(
+            bbox=grid.bbox,
+            horizontal_segments=(),
+            vertical_segments=(),
+            confidence=grid.coherence,
+        ))
+    return candidates
+
+
+def _cells_adjacent(a: BBox, b: BBox, tolerance: float = _CELL_EDGE_TOLERANCE) -> bool:
+    """True for two cells sharing an edge, or for a cell and its own fill."""
+    if all(abs(p - q) <= tolerance for p, q in ((a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1))):
+        return True
+    x_overlap = min(a.x1, b.x1) - max(a.x0, b.x0)
+    y_overlap = min(a.y1, b.y1) - max(a.y0, b.y0)
+    # Side by side: the shared band is the stroke width (wider for thick
+    # strokes, never a fifth of the cell) and the edge is shared along most of
+    # the shorter cell (a row-spanning cell shares its whole edge with each
+    # cell of the rows it spans).
+    x_band = max(tolerance, 0.2 * min(a.width, b.width))
+    y_band = max(tolerance, 0.2 * min(a.height, b.height))
+    if -tolerance <= x_overlap <= x_band and y_overlap >= 0.5 * min(a.height, b.height):
+        return True
+    # Stacked: a horizontal shared band, same columns or a column-spanning cell.
+    if -tolerance <= y_overlap <= y_band and x_overlap >= 0.5 * min(a.width, b.width):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------

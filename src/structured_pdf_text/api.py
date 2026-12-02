@@ -94,7 +94,13 @@ from .ocr.recovery import (
 )
 from .ocr.quality import assess_ocr_quality
 from .tables.detector import detect_tables_native
-from .tables.visual import detect_visual_table, detect_visual_table_in_region
+from .tables.visual import (
+    detect_remaining_visual_tables,
+    detect_visual_table,
+    detect_visual_table_in_region,
+    drop_ruling_glyphs,
+    strip_cell_ruling_glyphs,
+)
 from .tables.validation import (
     build_table_construction_diagnostics,
     validate_table_geometry,
@@ -365,17 +371,33 @@ class PdfTextExtractor:
                     # Paint-order check per glyph, in the modes that render:
                     # covered, same-color, clipped or invisible glyphs leave no
                     # ink, while text drawn over a solid fill remains visible.
+                    #
+                    # Form XObject characters above the page top have negative
+                    # screen cy (screen coords: y0=0 at top, y1=height at bottom).
+                    # Their pixel boxes map to negative image y-coordinates and
+                    # are always classified as inkless even though they are
+                    # visually present.  Run the ink check only on in-page
+                    # characters (cy >= page y0), then restore the exempted ones
+                    # so they remain in the text stream for reconciliation.
+                    page_y0 = native_page.bbox.y0
+                    xobj_tolerance_chars = [
+                        c for c in visible_characters if c.bbox.cy < page_y0
+                    ]
+                    in_page_chars = [
+                        c for c in visible_characters if c.bbox.cy >= page_y0
+                    ]
                     hidden_glyphs = source.hidden_glyphs(
                         page_index,
-                        visible_characters,
+                        in_page_chars,
                         native_page.bbox,
                         native_page.objects.rotation,
-                    ) if visible_characters else frozenset()
+                    ) if in_page_chars else frozenset()
                     if hidden_glyphs is not None:
-                        visible_characters, inkless_character_count = characters_without_ink(
-                            visible_characters,
+                        in_page_chars, inkless_character_count = characters_without_ink(
+                            in_page_chars,
                             hidden_glyphs,
                         )
+                        visible_characters = xobj_tolerance_chars + in_page_chars
                         redacted_character_count = inkless_character_count
                     else:
                         # Pixel heuristic for PDFium builds that cannot attribute
@@ -788,9 +810,16 @@ class PdfTextExtractor:
                     and not ocr_tokens
                     and not page_ocr_failed
                 ):
-                    blank_page_ocr = _is_visually_blank(ocr_image)
+                    visually_blank = _is_visually_blank(ocr_image)
+                    # T3-P16: a page holding only an emblem, photo or chart has
+                    # nothing to read; an empty OCR result is then correct.
+                    blank_page_ocr = visually_blank or not _has_text_like_ink(
+                        ocr_image, max(native_page.bbox.width, native_page.bbox.height),
+                    )
                     warnings.append(
                         "OCR produced no tokens for a visually blank page"
+                        if visually_blank else
+                        "OCR produced no tokens for a page without text-like ink"
                         if blank_page_ocr else
                         "OCR engine admission policy rejected every page observation as non-text"
                         if page_ocr_abstained else
@@ -1064,6 +1093,26 @@ class PdfTextExtractor:
                         if self.config.enable_tables or mode in {ExtractionMode.BALANCED, ExtractionMode.OCR}:
                             partial_reasons.append("visual_table_detection_unavailable")
 
+                # A scanned page is one image holding every table; the grid
+                # search returns its strongest ruling network only. Hide each
+                # table found and search the rest of the raster again.
+                if _should_run_visual and _visual_candidates:
+                    try:
+                        _visual_candidates.extend(detect_remaining_visual_tables(
+                            native_page, table_structure_image, tables + _visual_candidates,
+                            tokens=structure_tokens,
+                        ))
+                    except FatalExtractionError:
+                        raise
+                    except Exception as exc:
+                        raise_if_resource_exhausted(
+                            exc, page_index=page_index, stage="visual_table_detection",
+                            details=_process_memory_snapshot(),
+                        )
+                        warnings.append(
+                            f"Visual table detection unavailable: {type(exc).__name__}: {exc}"
+                        )
+
                 # VQ-22: for each image region not yet explained by any detected table,
                 # try a crop-based visual detection to find additional raster tables.
                 if _should_run_visual and table_structure_image is not None:
@@ -1119,6 +1168,7 @@ class PdfTextExtractor:
                             tables + _visual_candidates,
                             text_columns=getattr(self.ocr_engine, "text_column_policy", None),
                             structure_engine=_table_structure_engine,
+                            page_tokens=unmatched_ocr_tokens,
                         ))
                     except FatalExtractionError:
                         raise
@@ -1262,6 +1312,9 @@ class PdfTextExtractor:
                         warnings.append(f"Table cell OCR refinement unavailable: {type(exc).__name__}: {exc}")
                         raise_if_resource_exhausted(exc, page_index=page_index, stage="table_cell_ocr", details=_process_memory_snapshot())
                         partial_reasons.append("table_cell_ocr_unavailable")
+                # Cell re-reads include the cell's own rules ("| R$ 572,85 |").
+                for table in tables:
+                    strip_cell_ruling_glyphs(table)
                 try:
                     (
                         tables,
@@ -1650,6 +1703,9 @@ class PdfTextExtractor:
             preserve_headers_footers=self.config.preserve_headers_footers,
             document_warnings=document_warnings,
         )
+        if self.config.ocr_engine == "tesseract":
+            from .ocr.tesseract.postprocess import apply_tesseract_postprocessors
+            apply_tesseract_postprocessors(document)
         document.diagnostics.facts["assemble_ms"] = (time.perf_counter() - assemble_start) * 1000
         document.diagnostics.facts["total_ms"] = (time.perf_counter() - document_start) * 1000
         memory_end = _process_memory_snapshot()
@@ -1982,7 +2038,14 @@ def _recover_selected_regions(
         # signature, decorative element) — returning no text is a valid outcome.
         # Only treat no_text as a failure for non-figure regions or when there
         # were actual runtime errors alongside the empty result.
-        ocr_required = not is_figure or bool(all_errors)
+        # A region smaller than one legible glyph (e.g. a 6x6 pt fragment of a
+        # footer rule) cannot hold recoverable text; an empty result there is
+        # not a degraded page (T3-P03). Runtime errors still count as failures.
+        below_glyph = (
+            region.bbox.width < _MIN_TEXT_REGION_SIDE_PT
+            and region.bbox.height < _MIN_TEXT_REGION_SIDE_PT
+        )
+        ocr_required = (not is_figure and not below_glyph) or bool(all_errors)
         ocr_failed = (
             result.status in {"budget_blocked", "invalid_region", "runtime_error", "timeout", "resource_exhausted"}
             or (ocr_empty and ocr_required)
@@ -2754,6 +2817,69 @@ def _is_visually_blank(image: Any) -> bool:
         return False
 
 
+# Glyph-sized connected components: longest side between these sizes in PDF
+# points (about 4 pt to 40 pt type), and not much more elongated than a letter.
+_GLYPH_MIN_PT = 2.5
+_GLYPH_MAX_PT = 30.0
+_GLYPH_MAX_ASPECT = 3.0
+# Height of the band in which glyph bottoms (or left edges) count as aligned.
+_TEXT_LINE_BAND_PT = 4.0
+# Long side of an A4 page, used only when the page size is unknown.
+_DEFAULT_PAGE_LONG_SIDE_PT = 842.0
+_GLYPH_MIN_AREA_PX = 6
+# Glyphs are "aligned" when at least this many share one text-line band ...
+_GLYPHS_PER_TEXT_LINE = 4
+# ... and a page shows text-like ink with at least this many aligned glyphs.
+_MIN_ALIGNED_GLYPHS = 8
+
+
+def _has_text_like_ink(image: Any, page_long_side_pt: float | None = None) -> bool:
+    """Whether a raster page shows ink shaped like lines of text.
+
+    Consulted only after OCR returned no tokens for an OCR-primary page. Text
+    produces many glyph-sized connected components sharing baselines (rows,
+    or columns for text rotated by 90°/270°). Emblems, photos and charts give
+    at most a few scattered ones: on the V10 negative pages 0 aligned glyphs,
+    against 139 on a page with only two short stamps (V9 p10) and more than a
+    thousand on body text. Any uncertainty counts as text, keeping the page
+    flagged as a possible OCR failure. Sizes are physical (PDF points),
+    converted with the raster scale given by ``page_long_side_pt``.
+    """
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+        if not isinstance(image, Image.Image):
+            image = Image.fromarray(image)
+        gray = np.asarray(image.convert("L"))
+        height, width = gray.shape[:2]
+        if min(height, width) < 64:
+            return True
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        _count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    except MemoryError:
+        raise
+    except Exception:
+        return True
+    long_side = page_long_side_pt if page_long_side_pt and page_long_side_pt > 0 else _DEFAULT_PAGE_LONG_SIDE_PT
+    pixels_per_pt = float(max(height, width)) / long_side
+    band = max(1.0, _TEXT_LINE_BAND_PT * pixels_per_pt)
+    rows: dict[int, int] = {}
+    columns: dict[int, int] = {}
+    for x, y, w, h, area in stats[1:].tolist():
+        longest, shortest = max(w, h), max(1, min(w, h))
+        if (area < _GLYPH_MIN_AREA_PX or longest / shortest > _GLYPH_MAX_ASPECT
+                or not _GLYPH_MIN_PT * pixels_per_pt <= longest <= _GLYPH_MAX_PT * pixels_per_pt):
+            continue
+        rows[int((y + h) / band)] = rows.get(int((y + h) / band), 0) + 1
+        columns[int(x / band)] = columns.get(int(x / band), 0) + 1
+    aligned = max(
+        sum(count for count in rows.values() if count >= _GLYPHS_PER_TEXT_LINE),
+        sum(count for count in columns.values() if count >= _GLYPHS_PER_TEXT_LINE),
+    )
+    return aligned >= _MIN_ALIGNED_GLYPHS
+
+
 def _selected_page_indices(page_indices: tuple[int, ...] | None, page_count: int) -> list[int]:
     if page_indices is None:
         return list(range(page_count))
@@ -2860,6 +2986,10 @@ def _failed_page(page_index: int, exc: Exception, elapsed_ms: float) -> Structur
         diagnostics=diagnostics,
         native_evidence=None,
     )
+
+
+# Smallest box (both sides, PDF points) that can hold a legible glyph.
+_MIN_TEXT_REGION_SIDE_PT = 8.0
 
 
 # Same raster-dominance bound used by ``_is_raster_primary_candidate``.
@@ -3273,23 +3403,27 @@ def _refine_visual_table_ocr(
         if target is not None:
             engine.discard_selected_tokens(target)
         raise
+    # The re-read sees the table's vertical rules and returns them as "|".
+    # Bars glued to a value are left to the cell-level cleanup: the engine
+    # integrates its own result tokens and recognises them by identity.
+    tokens = drop_ruling_glyphs(list(result.tokens), table, strip_glued=False)
     if target is not None:
         try:
-            if not result.tokens:
+            if not tokens:
                 return None
             refined_table = detect_visual_table_in_region(
                 page=page, image=page_image, region=table_bbox, table_id=table.table_id,
-                tokens=list(result.tokens),
+                tokens=list(tokens),
                 structure_engine=engine.table_structure_engine,
             )
             candidate = _preserve_visual_grid(table, refined_table)
             if candidate is table:
-                candidate = _project_reading_onto_grid(table, result.tokens)
+                candidate = _project_reading_onto_grid(table, tokens)
             prepared = engine.token_refinement_policy.prepare_visual_table(table, candidate)
             if not engine.token_refinement_policy.accept_visual_table(table, prepared):
                 return None
             target.stage_candidate(prepared, preserve_cell_evidence=prepared is not candidate)
-            engine.integrate_selected_tokens(result.tokens, target)
+            engine.integrate_selected_tokens(tokens, target)
             return table, target.ocr_lines, target.ocr_tokens, result.ocr_passes, result.ocr_batches
         except IntegrationRejected:
             return None
@@ -3297,7 +3431,7 @@ def _refine_visual_table_ocr(
             engine.discard_selected_tokens(target)
     refined_tokens = [
         replace(token, provenance="visual_table_refinement")
-        for token in result.tokens
+        for token in tokens
     ]
     if not refined_tokens:
         return None

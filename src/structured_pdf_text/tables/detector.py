@@ -39,7 +39,7 @@ only after real-document validation confirms the two levels are fully redundant.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from statistics import median
 
 from structured_pdf_text.document import (
@@ -72,6 +72,44 @@ class _Grid:
     bbox: BBox
     coherence: float
     rectangular_cells: tuple[tuple[int, int, int, int], ...] = ()
+
+
+def _group_short_regions(
+    regions: list[LayoutRegion],
+    *,
+    max_lines: int = 2,
+    y_gap_threshold: float = 20.0,
+    x_overlap_min_fraction: float = 0.3,
+) -> list[list[LayoutRegion]]:
+    """Group adjacent short regions into composite candidates for borderless detection.
+
+    Tesseract assigns each table row its own paragraph block, so each row becomes
+    a separate LayoutRegion with 1–2 native_lines. The ``_candidates()`` function
+    in text_tracks requires ≥ 3 lines and returns [] for each individual region.
+    By merging y-adjacent, x-overlapping short regions, we reconstruct the logical
+    table block so that _candidates() can see the full row sequence.
+    """
+    short = [r for r in regions if len(r.native_lines) <= max_lines]
+    if len(short) < 2:
+        return []
+    short = sorted(short, key=lambda r: (r.bbox.y0, r.bbox.x0))
+    groups: list[list[LayoutRegion]] = []
+    current: list[LayoutRegion] = [short[0]]
+    for region in short[1:]:
+        prev = current[-1]
+        y_gap = region.bbox.y0 - prev.bbox.y1
+        overlap_width = min(region.bbox.x1, prev.bbox.x1) - max(region.bbox.x0, prev.bbox.x0)
+        ref_width = max(region.bbox.width, prev.bbox.width, 1.0)
+        x_ok = (overlap_width / ref_width) >= x_overlap_min_fraction
+        if y_gap <= y_gap_threshold and x_ok:
+            current.append(region)
+        else:
+            if len(current) >= 2:
+                groups.append(current)
+            current = [region]
+    if len(current) >= 2:
+        groups.append(current)
+    return groups
 
 
 def detect_tables_native(
@@ -132,6 +170,35 @@ def detect_tables_native(
         )
         if borderless is not None:
             tables.append(borderless)
+
+    # Pass 2 — merge adjacent short regions (1–2 lines each) and retry borderless
+    # detection on the composite.  Tesseract assigns each table row its own
+    # paragraph block; _candidates() requires ≥ 3 lines per region so individual
+    # rows are always rejected.  Grouping them reconstructs the logical block.
+    eligible_regions = [r for r in (regions or []) if r.kind in eligible_kinds]
+    for g_index, group in enumerate(_group_short_regions(eligible_regions), start=1):
+        composite_bbox = BBox(
+            min(r.bbox.x0 for r in group),
+            min(r.bbox.y0 for r in group),
+            max(r.bbox.x1 for r in group),
+            max(r.bbox.y1 for r in group),
+        )
+        composite = replace(
+            group[0],
+            region_id=f"page-{page.page_index + 1}:composite-{g_index}",
+            bbox=composite_bbox,
+            native_lines=[line for r in group for line in r.native_lines],
+        )
+        if any(_region_overlaps_table(composite, table) for table in tables):
+            continue
+        borderless = detect_borderless_table(
+            page,
+            composite,
+            table_id=f"page-{page.page_index + 1}:composite-borderless-{g_index}",
+        )
+        if borderless is not None:
+            tables.append(borderless)
+
     complete_borderless_cells(tables, regions or [])
     if allow_textpage_recovery:
         for table in tables:
@@ -189,7 +256,7 @@ def _detect_strict_grid(page: NativePageEvidence, limit: BBox, *, allow_single_c
         or [2.0]
     )
     if median_stroke > 8.0:
-        return _detect_rectangular_grid(paths, limit)
+        return _detect_rectangular_grid(paths, limit, page.bbox.height)
     thickness = max(4.0, median_stroke * 2.5)
     # Candidate horizontal lines: thin, wide enough to span most of the limit.
     horizontal = [
@@ -198,7 +265,7 @@ def _detect_strict_grid(page: NativePageEvidence, limit: BBox, *, allow_single_c
         if path.height <= thickness and path.width >= max(40.0, limit.width * 0.45)
     ]
     if not horizontal:
-        return _detect_rectangular_grid(paths, limit)
+        return _detect_rectangular_grid(paths, limit, page.bbox.height)
     # Derive grid height for vertical line filtering. Using all horizontal
     # lines inflates the estimate when header/footer rules are present. Instead
     # use any short-height vertical line candidates (height >= 30 pt) to anchor
@@ -230,18 +297,18 @@ def _detect_strict_grid(page: NativePageEvidence, limit: BBox, *, allow_single_c
     x_edges = _cluster_edges([path.cx for path in vertical], tolerance=max(2.0, thickness))
     y_edges = _cluster_edges([path.cy for path in horizontal], tolerance=max(2.0, thickness))
     if len(x_edges) < 2 or len(y_edges) < 2:
-        return _detect_rectangular_grid(paths, limit)
+        return _detect_rectangular_grid(paths, limit, page.bbox.height)
     if (not allow_single_cell and len(x_edges) == 2 and len(y_edges) == 2
             and max(y_edges) - min(y_edges) < page.bbox.height * 0.12):
         # One short ruled box is a frame (callout, boxed note) as often as a
         # table; compact multi-cell grids are kept.
-        return _detect_rectangular_grid(paths, limit)
+        return _detect_rectangular_grid(paths, limit, page.bbox.height)
     x0 = min(path.x0 for path in horizontal + vertical)
     y0 = min(path.y0 for path in horizontal + vertical)
     x1 = max(path.x1 for path in horizontal + vertical)
     y1 = max(path.y1 for path in horizontal + vertical)
     if x1 <= x0 or y1 <= y0:
-        return _detect_rectangular_grid(paths, limit)
+        return _detect_rectangular_grid(paths, limit, page.bbox.height)
     table_width = x1 - x0
     table_height = y1 - y0
     # Coherence: each horizontal line should span the full table width, and
@@ -255,7 +322,7 @@ def _detect_strict_grid(page: NativePageEvidence, limit: BBox, *, allow_single_c
         vertical_coverage = 0.70
     coherence = min(1.0, max(0.0, (horizontal_coverage + vertical_coverage) / 2.0))
     if coherence < 0.65:
-        return _detect_rectangular_grid(paths, limit)
+        return _detect_rectangular_grid(paths, limit, page.bbox.height)
     return _Grid(
         x_edges=tuple(x_edges),
         y_edges=tuple(y_edges),
@@ -264,7 +331,7 @@ def _detect_strict_grid(page: NativePageEvidence, limit: BBox, *, allow_single_c
     )
 
 
-def _detect_rectangular_grid(paths: list[BBox], limit: BBox) -> _Grid | None:
+def _detect_rectangular_grid(paths: list[BBox], limit: BBox, page_height: float | None = None) -> _Grid | None:
     """Infer a grid from repeated rectangular cell outlines.
 
     Some producers draw each cell as a filled/stroked rectangle rather than
@@ -278,9 +345,15 @@ def _detect_rectangular_grid(paths: list[BBox], limit: BBox) -> _Grid | None:
     because one rectangle may span more than one adjacent edge pair.
     """
 
+    paths = _without_cell_content(paths)
     if len(paths) < 4:
         return None
-    tolerance = 2.5
+    # Neighbouring cell outlines overlap by the stroke width, so one boundary
+    # is reported as two close edges (the bottom of a cell, the top of the
+    # next). The tolerance merges them: 2.5 pt, or a fifth of the typical cell
+    # side for thicker strokes; distinct boundaries are a whole cell apart.
+    sides = [min(path.width, path.height) for path in paths if min(path.width, path.height) > 4.0]
+    tolerance = max(2.5, 0.2 * median(sides)) if sides else 2.5
     x_edges = _cluster_edges(
         [value for path in paths for value in (path.x0, path.x1)],
         tolerance=tolerance,
@@ -346,6 +419,15 @@ def _detect_rectangular_grid(paths: list[BBox], limit: BBox) -> _Grid | None:
         return None
     if not BBox(x0, y0, x1, y1).overlap_ratio(limit) > 0.50:
         return None
+    # A rectangular-cell grid covering nearly the entire page height is almost
+    # always a form frame (page border + decorative rectangles), not a data
+    # table. Real tables occupy a subsection of the page. The threshold rejects
+    # grids taller than 85 % of the page to suppress full-page false positives
+    # observed in V9 form documents (p042, p047, p057, p068, p077, p090, p094).
+    # It is measured against the page, not the search window: a table region
+    # fits its table closely, so any table would exceed 85 % of it.
+    if y1 - y0 > (page_height if page_height is not None else limit.height) * 0.85:
+        return None
     return _Grid(
         x_edges=tuple(x_edges),
         y_edges=tuple(y_edges),
@@ -353,6 +435,33 @@ def _detect_rectangular_grid(paths: list[BBox], limit: BBox) -> _Grid | None:
         coherence=min(1.0, 0.65 + 0.35 * occupancy),
         rectangular_cells=tuple(sorted(cells)),
     )
+
+
+def _without_cell_content(paths: list[BBox]) -> list[BBox]:
+    """Drop the boxes drawn inside a cell (a vector check box and its tick, an icon).
+
+    Their edges are not grid boundaries: the check boxes of a 6×4 table made
+    it fall below the occupancy threshold (V11 p54). Such a box is much
+    smaller than the box that most closely contains it, and that container
+    holds only a few boxes (a cell with its check box, a check box with the
+    strokes of its tick). The cells of a table drawn inside a larger panel are
+    small inside the panel too, but the panel holds the whole table, so they
+    are kept; so is a cell's own fill, which is nearly its size.
+    """
+    def inside(path: BBox, other: BBox) -> bool:
+        return (other.x0 - 0.5 <= path.x0 and path.x1 <= other.x1 + 0.5
+                and other.y0 - 0.5 <= path.y0 and path.y1 <= other.y1 + 0.5)
+
+    def content(path: BBox) -> bool:
+        containers = [other for other in paths
+                      if other is not path and path.area < 0.25 * other.area and inside(path, other)]
+        if not containers:
+            return False
+        innermost = min(containers, key=lambda box: box.area)
+        held = sum(other is not innermost and inside(other, innermost) for other in paths)
+        return held < 4
+
+    return [path for path in paths if not content(path)]
 
 
 def _nearest_edge(value: float, edges: list[float], tolerance: float) -> int | None:

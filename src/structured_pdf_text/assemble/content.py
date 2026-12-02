@@ -28,6 +28,7 @@ from structured_pdf_text.document import (
     detect_inline_style,
 )
 from structured_pdf_text.geometry import BBox
+from structured_pdf_text.tables.visual import is_ruling_glyph
 from structured_pdf_text.assemble.conservation import line_identity
 from structured_pdf_text.text.line_detector import lines_to_text
 from structured_pdf_text.text.normalize import normalize_reading_text
@@ -349,6 +350,11 @@ def _table_token_claim_strength(
                 return 2
         if id(token) in cell_python_ids:
             return 2
+        if is_ruling_glyph(token, table):
+            # A bar read on a column rule is the table's own drawing; it is
+            # never a cell token (drop_ruling_glyphs), so evidence cannot
+            # claim it.
+            return 1
         if cell_evidence_ids or cell_python_ids:
             return 0
 
@@ -455,6 +461,8 @@ def _build_region_blocks(
     if ordered_lines is None:
         ordered_lines, _ = order_lines_in_region(region)
     kind = _content_kind_from_region(region.kind)
+    if kind == ContentKind.UNKNOWN:
+        kind = ContentKind.TEXT
 
     # Find every table that intersects this region, even when its block was
     # emitted in an earlier region. Previously emitted tables still own their
@@ -593,7 +601,7 @@ def _place_visual_tables_between_prose(blocks, tables):
     for block in blocks:
         if block.table_id not in visual or block.kind != ContentKind.TABLE:
             continue
-        coordinates = reading_coordinates(visual[block.table_id].cells)
+        coordinates = _quarter_turn_frame(reading_coordinates(visual[block.table_id].cells))
 
         def projected(box):
             if coordinates is None:
@@ -619,6 +627,24 @@ def _place_visual_tables_between_prose(blocks, tables):
             remaining.insert(min(after), block)
             result = remaining
     return result
+
+
+def _quarter_turn_frame(coordinates):
+    """Keep only the reading direction of a table frame (T3-P34).
+
+    A quarter turn changes how the page around a raster table is read; the
+    small skew of a scanned table does not, and projecting level prose through
+    it tilts a wide line into the table's band.
+    """
+    if coordinates is None:
+        return None
+    ox, oy = coordinates(0.0, 0.0)
+    columns = [coordinates(1.0, 0.0), coordinates(0.0, 1.0)]
+    a, c = (round(columns[0][0] - ox), round(columns[0][1] - oy))
+    b, d = (round(columns[1][0] - ox), round(columns[1][1] - oy))
+    if abs(a*d - b*c) != 1:
+        return coordinates
+    return lambda x, y: (a*x + b*y, c*x + d*y)
 
 
 def _table_intersects_region(

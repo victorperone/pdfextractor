@@ -37,9 +37,18 @@ from typing import TYPE_CHECKING
 
 from structured_pdf_text.document import LayoutRegion, RegionKind, TextLine
 from structured_pdf_text.geometry import BBox
+from structured_pdf_text.ocr.reconstruct import LEVEL_TEXT_MAX_SLOPE, ocr_text_column_layout, text_column_bands
 
 if TYPE_CHECKING:
     pass
+
+
+# An OCR line at least this many times the body line height is title-sized.
+OCR_TITLE_LINE_RATIO = 1.28
+# T3-P06, level text only: a title-sized line whose gaps to the previous and
+# next lines of the same flow are within this fraction of the body line height
+# is a body line with a tall box, embedded in its paragraph.
+_EMBEDDED_LINE_GAP_RATIO = 0.35
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +240,7 @@ def reconstruct_ocr_layout(
             output.append(_reclassify_one(region, _body_ocr_height_median(regions), page_bbox.height))
             continue
 
+        gutters, slope = ocr_text_column_layout(region.ocr_tokens, page_bbox)
         arranged = (text_columns.arrange(region.ocr_lines, region.ocr_tokens, page_index, page_bbox)
                     if text_columns is not None else None)
         if arranged is not None:
@@ -238,8 +248,12 @@ def reconstruct_ocr_layout(
             flow_starts = {id(flow[0]) for flow in arranged}
             column_headings = {id(line) for flow in arranged for line in text_columns.column_heading(flow, page_bbox)}
         else:
-            lines = (line_order_policy(region.ocr_lines, page_bbox) if callable(line_order_policy)
-                     else _order_ocr_lines_by_columns(region.ocr_lines, page_bbox))
+            if gutters:
+                lines = _order_ocr_lines_by_text_gutters(region.ocr_lines, gutters, slope)
+            elif callable(line_order_policy):
+                lines = line_order_policy(region.ocr_lines, page_bbox)
+            else:
+                lines = _order_ocr_lines_by_columns(region.ocr_lines, page_bbox)
             flow_starts = set()
             column_headings = set()
         heights = [line.bbox.height for line in lines if line.bbox.height > 0]
@@ -261,21 +275,28 @@ def reconstruct_ocr_layout(
             top = line.bbox.y0 <= page_bbox.height * 0.08
             bottom = line.bbox.y1 >= page_bbox.height * 0.84
             marker = _BULLET_RE.match(text)
+            if marker and _is_dash_continuation(line, previous, same_flow, assigned, body_height):
+                marker = None
             uppercase = sum(char.isupper() for char in text if char.isalpha())
             letters = sum(char.isalpha() for char in text)
             uppercase_ratio = uppercase / max(letters, 1)
             short_heading = 2 <= len(text) <= 120 and not text.endswith(('.', ',', ';'))
             centered = abs(line.bbox.cx - page_bbox.width / 2) <= page_bbox.width * 0.18
             numbered = bool(re.match(r"^(?:\d+(?:\.\d+)*\.?|cap[ií]tulo|se[cç][aã]o|anexo|ap[eê]ndice)\b", text, re.I))
+            level_text = abs(slope) <= LEVEL_TEXT_MAX_SLOPE
             if id(line) in column_headings:
                 kind = RegionKind.TITLE
             elif marker:
                 kind = RegionKind.LIST
-            elif _CAPTION_RE.match(text) and len(text) <= _CAPTION_MAX_CHARS:
+            elif (_CAPTION_RE.match(text) and len(text) <= _CAPTION_MAX_CHARS
+                  and not (level_text and ratio >= OCR_TITLE_LINE_RATIO)):
+                # A title-sized line is a heading even if it opens with a
+                # caption word ("Quadro de acompanhamento | ...").
                 kind = RegionKind.CAPTION
             elif bottom and ratio < 0.88:
                 kind = RegionKind.FOOTNOTE
-            elif short_heading and (ratio >= 1.28 or (gap_above > body_height * 2.5 and (centered or numbered or uppercase_ratio >= 0.65))):
+            elif (short_heading and _cell_gaps(line) < 2
+                  and (ratio >= OCR_TITLE_LINE_RATIO or (gap_above > body_height * 2.5 and (centered or numbered or uppercase_ratio >= 0.65)))):
                 kind = RegionKind.TITLE
             elif top and (centered or uppercase_ratio >= 0.75):
                 kind = RegionKind.HEADER
@@ -283,9 +304,15 @@ def reconstruct_ocr_layout(
                 kind = RegionKind.FOOTER
             else:
                 kind = RegionKind.TEXT
+            if (kind == RegionKind.TITLE and id(line) not in column_headings and level_text
+                    and _is_embedded_in_paragraph(lines, index, assigned, page_bbox, body_height)):
+                kind = RegionKind.TEXT
             # A line in another flow lying wholly above its predecessor starts
-            # the next column: one region must never bridge the gutter.
-            new_column = bool(previous and not same_flow and line.bbox.y1 <= previous.bbox.y0)
+            # the next column: one region must never bridge the gutter. Lines
+            # already ordered by validated line-identity gutters (Tesseract)
+            # keep their single flow; splitting them lets region ordering
+            # interleave the columns again.
+            new_column = bool(not gutters and previous and not same_flow and line.bbox.y1 <= previous.bbox.y0)
             new_column = new_column or id(line) in flow_starts
             # The last lines of a text column near the page bottom continue
             # its paragraph; they are not page furniture.
@@ -296,8 +323,11 @@ def reconstruct_ocr_layout(
             assigned.append((line, kind, new_column))
 
         groups: list[tuple[RegionKind, list[TextLine]]] = []
+        level_region = abs(slope) <= LEVEL_TEXT_MAX_SLOPE
         for line, kind, new_column in assigned:
-            if groups and groups[-1][0] == kind and not new_column:
+            if groups and groups[-1][0] == kind and not new_column and not (
+                level_region and kind == RegionKind.TITLE and _starts_new_heading(groups[-1][1][-1], line)
+            ):
                 groups[-1][1].append(line)
             else:
                 groups.append((kind, [line]))
@@ -320,6 +350,142 @@ def reconstruct_ocr_layout(
                 ocr_flow=(region.region_id, group_index) if arranged is not None else None,
             ))
     return reclassify_ocr_regions(output, page_height=page_bbox.height)
+
+
+def _cell_gaps(line: TextLine) -> int:
+    """Gaps between the words of a line wider than twice its height.
+
+    A table row has one at each cell boundary; the words of a heading are
+    evenly spaced. A row starting with a number ("001 peças de reposição
+    25/09/2026 …") otherwise passes the heading rule and leaves the table
+    region as a Markdown heading (V9 p76, V10 p4). A line read as a single
+    token has no measurable gap and is not affected.
+    """
+    words = sorted((token for token in line.tokens if token.text.strip()), key=lambda token: token.bbox.x0)
+    height = line.bbox.height
+    return sum(right.bbox.x0 - left.bbox.x1 > 2.0 * height for left, right in zip(words, words[1:]))
+
+
+def _is_embedded_in_paragraph(
+    lines: list[TextLine],
+    index: int,
+    assigned: list[tuple[TextLine, RegionKind]],
+    page_bbox: BBox,
+    body_height: float,
+) -> bool:
+    """Return True when ``lines[index]`` sits inside a paragraph (T3-P06).
+
+    The previous line of the same flow is body text and the gaps above and
+    below are within the paragraph's own line spacing: a box made tall by
+    accents or descenders, not a heading. Such a line split out as a region
+    also broke the paragraph and interleaved columns in the assembly.
+    """
+    line = lines[index]
+    limit = body_height * _EMBEDDED_LINE_GAP_RATIO
+
+    def same_flow(other: TextLine) -> bool:
+        return abs(other.bbox.x0 - line.bbox.x0) <= page_bbox.width * 0.12
+
+    if not index or not assigned or assigned[-1][1] != RegionKind.TEXT:
+        return False
+    previous = lines[index - 1]
+    if not same_flow(previous) or line.bbox.y0 - previous.bbox.y1 > limit:
+        return False
+    if index + 1 >= len(lines):
+        return False
+    following = lines[index + 1]
+    return same_flow(following) and following.bbox.y0 - line.bbox.y1 <= limit
+
+
+def _starts_new_heading(previous: TextLine, line: TextLine) -> bool:
+    """Heading lines are set tight: a title line separated from the previous
+    title line by more than a line height is another heading (T3-P06), e.g. a
+    page header, the page title and a metadata line one under the other."""
+    return line.bbox.y0 - previous.bbox.y1 > max(previous.bbox.height, line.bbox.height)
+
+
+_DASH_START_RE = re.compile(r"^[–—]\s+")
+
+
+def _is_dash_continuation(
+    line: TextLine,
+    previous: TextLine | None,
+    same_flow: bool,
+    assigned: list[tuple[TextLine, RegionKind]],
+    body_height: float,
+) -> bool:
+    """Whether a line opening with an en/em dash continues the line above.
+
+    A wrapped title such as "Secretaria Regional de Controle — Extrato de
+    tramitação" puts the dash at the start of its second line; it is not a
+    list bullet. The line continues the previous one when both belong to the
+    same text flow, sit one line apart, the previous line does not end a
+    sentence or a clause and is not itself a list item. Hyphen and symbol
+    bullets are unaffected.
+    """
+    if previous is None or not same_flow or not _DASH_START_RE.match(line.text.strip()):
+        return False
+    if assigned and assigned[-1][1] == RegionKind.LIST:
+        return False
+    previous_text = previous.text.strip()
+    if not previous_text or previous_text.endswith((".", ":", ";", "!", "?")):
+        return False
+    return line.bbox.y0 - previous.bbox.y1 <= body_height
+
+
+def _order_ocr_lines_by_text_gutters(
+    lines: list[TextLine], gutters: list[tuple[float, float, float]], slope: float = 0.0,
+) -> list[TextLine]:
+    """Order OCR lines column by column inside each band of text columns.
+
+    ``gutters`` are the running-text column gutters validated from the
+    engine's own line segmentation (``ocr_text_column_gutters``, Tesseract
+    only). Gutters sharing most of their vertical extent form one band, so a
+    page with three columns above and two below reads the upper band column
+    by column and then the lower one (T3-P10). Lines outside every band, or
+    running across a band's gutter, keep their top-to-bottom position; a band
+    is emitted where its first line appears in that order. Gutters and line
+    positions are compared in the frame rectified by ``slope`` (see
+    ``ocr_text_column_layout``), so a skewed scan orders its columns too.
+    """
+    def x_at(line: TextLine, x: float) -> float:
+        return x + slope * line.bbox.cy
+
+    def y_at(line: TextLine, y: float) -> float:
+        return y - slope * line.bbox.cx
+
+    visual_order = sorted(lines, key=lambda line: (y_at(line, line.bbox.y0), x_at(line, line.bbox.x0)))
+    bands = text_column_bands(gutters)
+
+    def band_of(line: TextLine) -> int | None:
+        cy, x0, x1 = y_at(line, line.bbox.cy), x_at(line, line.bbox.x0), x_at(line, line.bbox.x1)
+        for index, (top, bottom, mids) in enumerate(bands):
+            if top <= cy <= bottom and not any(x0 < mid < x1 for mid in mids):
+                return index
+        return None
+
+    members: dict[int, list[TextLine]] = {}
+    assignment: dict[int, int | None] = {}
+    for line in visual_order:
+        band = band_of(line)
+        assignment[id(line)] = band
+        if band is not None:
+            members.setdefault(band, []).append(line)
+    result: list[TextLine] = []
+    emitted: set[int] = set()
+    for line in visual_order:
+        band = assignment[id(line)]
+        if band is None:
+            result.append(line)
+        elif band not in emitted:
+            emitted.add(band)
+            mids = bands[band][2]
+            result.extend(sorted(
+                members[band],
+                key=lambda item: (sum(mid < x_at(item, item.bbox.cx) for mid in mids),
+                                  y_at(item, item.bbox.y0), x_at(item, item.bbox.x0)),
+            ))
+    return result
 
 
 def _order_ocr_lines_by_columns(lines: list[TextLine], page_bbox: BBox) -> list[TextLine]:

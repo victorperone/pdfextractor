@@ -177,6 +177,46 @@ class ProseVsTableClassifier:
             reasons.append("code_layout_signal")
         if leader_ratio >= 0.50:
             reasons.append("dot_leader_index")
+        # A two-column block where most first-column cells end with ":" is a
+        # key-value form field, not a data table.  Real tables have data values
+        # in every column; form blocks have short colon-terminated labels on
+        # the left and free-form values on the right.
+        if column_count == 2:
+            first_col_texts = [
+                group.text.rstrip()
+                for row in assignments
+                for col, group in row
+                if col == 0
+            ]
+            if first_col_texts:
+                colon_ratio = sum(text.endswith(":") for text in first_col_texts) / len(first_col_texts)
+                if colon_ratio >= 0.80:
+                    reasons.append("form_label_colon_pattern")
+        # When the label column (col 0) is dominated by long prose phrases the
+        # candidate is paragraph text with spurious column groups injected by OCR
+        # noise from decorative image elements beside the text.  Legitimate table
+        # label columns contain short codes or identifiers, not prose sentences.
+        label_col_texts = [
+            group.text
+            for row in assignments
+            for col, group in row
+            if col == 0
+        ]
+        if label_col_texts:
+            label_long_ratio = sum(
+                len(text.split()) >= 5 or len(text) >= 40
+                for text in label_col_texts
+            ) / len(label_col_texts)
+            if label_long_ratio >= 0.60:
+                reasons.append("prose_dominant_label_column")
+        # Non-label cells containing the pipe character "|" are OCR artifacts
+        # from rotated or mirrored printed text, not genuine table data.
+        # Threshold 0.10: catches 1-pipe-in-9-cells (11.1%) from rotated-table
+        # body-only runs where the garbled header is rejected as a prefix.
+        if non_label_cells:
+            pipe_cell_count = sum("|" in group.text for group in non_label_cells)
+            if pipe_cell_count / len(non_label_cells) >= 0.10:
+                reasons.append("pipe_chars_in_nolabel_cells")
         accepted = not reasons
         confidence = max(
             0.0,
@@ -268,7 +308,9 @@ def detect_borderless_tables(
         box = BBox.union_all([line.bbox for line in candidate.lines])
         if any(box.overlap_ratio(t.page_fragments[0].bbox) >= .5 for t in tables):
             continue
-        tables.append(_build_table(page, region, candidate, f"{table_id}-{len(tables)+1}"))
+        table = _build_table(page, region, candidate, f"{table_id}-{len(tables)+1}")
+        if table is not None:
+            tables.append(table)
     return tables
 
 
@@ -355,15 +397,34 @@ def _candidates(region: LayoutRegion) -> list[_Candidate]:
         if both
     ]
     break_gap = max(18.0, typical_height * 2.4, 1.6 * median(row_gaps) if row_gaps else 0.0)
+    # A 1-group line immediately following a multi-group line and within
+    # continuation_height is treated as a wrapped-cell continuation (e.g. a
+    # description word that spills to a second line) rather than a run-breaker.
+    # Only the FIRST consecutive 1-group line qualifies; a second consecutive
+    # 1-group line indicates paragraph text, not a wrapped cell, and breaks the run.
+    continuation_height = max(5.0, typical_height * 1.5)
     runs: list[list[tuple[TextLine, tuple[_CellGroup, ...]]]] = []
     current: list[tuple[TextLine, tuple[_CellGroup, ...]]] = []
     previous: TextLine | None = None
+    consecutive_continuations: int = 0
     for line in lines:
         groups = _cell_groups(line, gap_threshold)
         vertical_break = previous is not None and (
             line.bbox.y0 - previous.bbox.y1 > break_gap
         )
-        if len(groups) < 2 or vertical_break:
+        is_continuation = (
+            len(groups) < 2
+            and previous is not None
+            and line.bbox.y0 - previous.bbox.y1 <= continuation_height
+            and consecutive_continuations < 1
+        )
+        if len(groups) >= 2:
+            consecutive_continuations = 0
+        elif is_continuation:
+            consecutive_continuations += 1
+        else:
+            consecutive_continuations = 0
+        if vertical_break or (len(groups) < 2 and not is_continuation):
             if len(current) >= 3:
                 runs.append(current)
             current = []
@@ -753,8 +814,10 @@ def _build_table(
     region: LayoutRegion,
     candidate: _Candidate,
     table_id: str,
-) -> StructuredTable:
+) -> StructuredTable | None:
     """Construct a :class:`~structured_pdf_text.document.StructuredTable` from an accepted *candidate*.
+
+    Returns ``None`` when the candidate's rows are not in vertical order.
 
     Derives column edges as midpoints between consecutive anchors (bounded by
     the table bbox) and row edges as midpoints between consecutive line centres.
@@ -769,6 +832,11 @@ def _build_table(
     x_edges.extend((left + right) / 2.0 for left, right in zip(anchors, anchors[1:]))
     x_edges.append(table_bbox.x1)
     y_centers = [line.bbox.cy for line in lines]
+    if any(lower <= upper for upper, lower in zip(y_centers, y_centers[1:])) or any(
+            right <= left for left, right in zip(anchors, anchors[1:])):
+        # Rows out of vertical order (overlapping OCR lines of a tilted scan)
+        # are not a grid; their midpoints gave inverted cell boxes.
+        return None
     y_edges = [table_bbox.y0]
     y_edges.extend((top + bottom) / 2.0 for top, bottom in zip(y_centers, y_centers[1:]))
     y_edges.append(table_bbox.y1)

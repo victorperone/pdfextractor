@@ -60,39 +60,12 @@ def reconstruct_ocr_lines(
         return []
     page_width, page_height = _page_size(visible, page_bbox)
     virtual_boxes = {id(token): _virtual_bbox(token, page_bbox, page_width, page_height, page_rotation) for token in visible}
-    # A skewed scan tilts every text line by the same angle. Grouping by the
-    # raw center then joins a cell with the next row's cells; measure the
-    # center along the dominant tilt instead (upright pages only).
-    slope = 0.0 if page_rotation % 360 else _dominant_slope(visible)
-    # The axis-aligned box of a tilted observation is taller than its text by
-    # |slope| * width; a wide title would otherwise widen the tolerance until
-    # its wrapped second line joins the next line.
-    heights = [max(box.height - abs(slope) * box.width, box.height * 0.35)
-               for box in virtual_boxes.values() if box.height > 0]
-    tolerance = max(2.0, (median(heights) if heights else 10.0) * 0.65)
-
-    def level(token: OcrToken) -> float:
-        box = virtual_boxes[id(token)]
-        return box.cy - slope * box.cx
-
-    groups: list[list[OcrToken]] = []
-    centers: list[float] = []
-    for token in sorted(visible, key=lambda item: (level(item), virtual_boxes[id(item)].x0)):
-        center = level(token)
-        best_index = min(
-            range(len(centers)),
-            key=lambda index: abs(centers[index] - center),
-            default=None,
-        )
-        if best_index is None or abs(centers[best_index] - center) > tolerance:
-            groups.append([token])
-            centers.append(center)
-        else:
-            groups[best_index].append(token)
-            centers[best_index] = median(level(item) for item in groups[best_index])
-
-    if not page_rotation % 360:
-        groups = _split_at_prose_gutter(groups, virtual_boxes)
+    if (not page_rotation % 360 and any(token.layout_line_id for token in visible)
+            and not _engine_lines_mostly_vertical(visible, virtual_boxes)):
+        # Only Tesseract reports its own line identity (T3-P10/T3-P18).
+        groups = _group_engine_lines(_drop_conflicting_rereads(visible, virtual_boxes), virtual_boxes, page_width)
+    else:
+        groups = _group_tokens_by_level(visible, virtual_boxes, page_rotation)
 
     lines: list[TextLine] = []
     for line_index, group in enumerate(groups):
@@ -366,6 +339,510 @@ def _inverse_visual_bbox(box: BBox, rotation: int, page_width: float, page_heigh
     return box
 
 
+def _group_tokens_by_level(
+    visible: list[OcrToken], virtual_boxes: dict[int, BBox], page_rotation: int,
+) -> list[list[OcrToken]]:
+    """Group OCR observations into visual lines by their vertical level."""
+    # A skewed scan tilts every text line by the same angle. Grouping by the
+    # raw center then joins a cell with the next row's cells; measure the
+    # center along the dominant tilt instead (upright pages only).
+    slope = 0.0 if page_rotation % 360 else _dominant_slope(visible)
+    # The axis-aligned box of a tilted observation is taller than its text by
+    # |slope| * width; a wide title would otherwise widen the tolerance until
+    # its wrapped second line joins the next line.
+    heights = [max(box.height - abs(slope) * box.width, box.height * 0.35)
+               for box in virtual_boxes.values() if box.height > 0]
+    tolerance = max(2.0, (median(heights) if heights else 10.0) * 0.65)
+
+    def level(token: OcrToken) -> float:
+        box = virtual_boxes[id(token)]
+        return box.cy - slope * box.cx
+
+    groups: list[list[OcrToken]] = []
+    centers: list[float] = []
+    for token in sorted(visible, key=lambda item: (level(item), virtual_boxes[id(item)].x0)):
+        center = level(token)
+        best_index = min(
+            range(len(centers)),
+            key=lambda index: abs(centers[index] - center),
+            default=None,
+        )
+        if best_index is None or abs(centers[best_index] - center) > tolerance:
+            groups.append([token])
+            centers.append(center)
+        else:
+            groups[best_index].append(token)
+            centers[best_index] = median(level(item) for item in groups[best_index])
+
+    if not page_rotation % 360:
+        groups = _split_at_prose_gutter(groups, virtual_boxes)
+    return groups
+
+
+# Column gutters between flows of running text (engine line identity path).
+# A gutter needs a horizontal gap of at least this many body-text heights ...
+_GUTTER_MIN_GAP_HEIGHTS = 1.5
+# ... with running text on both sides in this many vertically contiguous rows,
+_GUTTER_MIN_ROWS = 3
+# where consecutive supporting rows are at most this many heights apart.
+_GUTTER_MAX_ROW_GAP_HEIGHTS = 6.0
+# A gutter grows over at most this many adjacent rows above and below its
+# supporting rows (column headings, short final lines of the flows).
+_GUTTER_MAX_EXTENSION_ROWS = 2
+# Running text: an engine line with at least this many words that spans at
+# least this fraction of the page width. Table cells and labels are shorter.
+_PROSE_MIN_WORDS = 4
+_PROSE_MIN_PAGE_WIDTH = 0.15
+
+
+# Two engine calls reading the same spot (page OCR and a region re-read of a
+# table cell) produce boxes that almost coincide; joined into one line they
+# read "€ 98,4096,40" (V8 p4/p58, T3-P28).
+_REREAD_MIN_IOU = 0.6
+# A crop that cuts a word, or a noisy pass over a well-read word, gives a
+# second reading whose box lies inside the other's without matching it
+# (V9 p58: "333,92" at 0.672 inside "2.333,52" at 0.966, IoU 0.57; "R$" at
+# 0.959 inside "R$E" at 0.315). Joined, the cell reads "R$ 2.333,52333,92"
+# (T3-P39).
+_REREAD_CONTAINED_MIN = 0.8
+# Below this confidence an enclosing reading is noise rather than a word.
+_REREAD_NOISE_MAX_CONFIDENCE = 0.5
+
+
+def _drop_conflicting_rereads(tokens: list[OcrToken], boxes: dict[int, BBox]) -> list[OcrToken]:
+    """Keep one reading where different engine calls read the same spot.
+
+    Applies only to tokens carrying the engine's line identity, whose prefix
+    identifies the recognition call (Tesseract). Two tokens from different
+    calls whose boxes overlap with IoU >= ``_REREAD_MIN_IOU`` are two readings
+    of the same word: the higher-confidence one is kept (V8 p4: "98,40" at
+    0.925 over "96,40" at 0.632).
+
+    A reading whose box lies almost wholly inside a reading of another call
+    (``_REREAD_CONTAINED_MIN`` of its area) is the same spot read again: a
+    less confident inner reading is a partial re-read and is dropped ("333,92"
+    inside "2.333,52"); a noisy enclosing reading (below
+    ``_REREAD_NOISE_MAX_CONFIDENCE``) over a more confident inner one is
+    dropped instead ("R$E" around "R$", T3-P39). Two confident readings are
+    both kept. Partial overlaps at crop borders, tokens of one call and
+    tokens of other engines are left untouched.
+    """
+    scoped = [token for token in tokens if token.layout_line_id]
+    if len({token.layout_line_id.split(":", 1)[0] for token in scoped}) < 2:
+        return tokens
+    dropped: set[int] = set()
+    ordered = sorted(scoped, key=lambda token: boxes[id(token)].x0)
+    for index, first in enumerate(ordered):
+        if id(first) in dropped:
+            continue
+        first_box = boxes[id(first)]
+        for second in ordered[index + 1:]:
+            second_box = boxes[id(second)]
+            if second_box.x0 >= first_box.x1:
+                break
+            if (id(second) in dropped
+                    or first.layout_line_id.split(":", 1)[0] == second.layout_line_id.split(":", 1)[0]
+                    or first_box.iou(second_box) < _REREAD_MIN_IOU):
+                continue
+            loser = first if (first.confidence or 0.0) < (second.confidence or 0.0) else second
+            dropped.add(id(loser))
+            if loser is first:
+                break
+    remaining = [token for token in ordered if id(token) not in dropped]
+    for index, first in enumerate(remaining):
+        if id(first) in dropped:
+            continue
+        first_box = boxes[id(first)]
+        for second in remaining[index + 1:]:
+            second_box = boxes[id(second)]
+            if second_box.x0 >= first_box.x1:
+                break
+            if (id(second) in dropped
+                    or first.layout_line_id.split(":", 1)[0] == second.layout_line_id.split(":", 1)[0]):
+                continue
+            inner, outer = (first, second) if first_box.area <= second_box.area else (second, first)
+            if boxes[id(inner)].overlap_ratio(boxes[id(outer)]) < _REREAD_CONTAINED_MIN:
+                continue
+            loser = _contained_reread_loser(inner, outer)
+            if loser is None:
+                continue
+            dropped.add(id(loser))
+            if loser is first:
+                break
+    return [token for token in tokens if id(token) not in dropped]
+
+
+def _contained_reread_loser(inner: OcrToken, outer: OcrToken) -> OcrToken | None:
+    """The reading to drop when ``inner`` lies inside ``outer`` (T3-P39)."""
+    inner_confidence = inner.confidence or 0.0
+    outer_confidence = outer.confidence or 0.0
+    if inner_confidence < outer_confidence:
+        return inner
+    if outer_confidence < _REREAD_NOISE_MAX_CONFIDENCE and outer_confidence < inner_confidence:
+        return outer
+    return None
+
+
+def _group_engine_lines(
+    tokens: list[OcrToken], boxes: dict[int, BBox], page_width: float,
+) -> list[list[OcrToken]]:
+    """Group word tokens into visual lines using the engine's line identity.
+
+    Tesseract's page segmentation already separates columns into blocks and
+    reports which words form one text line (``layout_line_id``). Word-level
+    grouping by height alone joins the same row of neighbouring columns into
+    one line (T3-P10) and, on skewed scans, mixes words of adjacent lines
+    because Tesseract boxes carry no polygon for slope estimation (T3-P18).
+
+    Engine lines are kept whole. Lines at the same height are still joined
+    into one visual row, which preserves table rows whose cells the engine
+    put in separate blocks. A row is split only at a validated column gutter
+    (see ``_validated_gutters``).
+    """
+    rows, centers, spans, body, slope = _engine_rows(tokens, boxes)
+    gutters = _validated_gutters(rows, centers, spans, body, page_width, slope)
+    bands = text_column_bands(gutters)
+    # (row index, band index or None, column index, tokens) per visual line.
+    entries: list[tuple[int, int | None, int, list[OcrToken]]] = []
+    for row_index, (row, center) in enumerate(zip(rows, centers)):
+        active = [mid for mid, top, bottom in gutters if top <= center <= bottom]
+        band = next((index for index, (top, bottom, _) in enumerate(bands) if top <= center <= bottom), None)
+        mids = bands[band][2] if band is not None else []
+        segments: list[tuple[float, float, list[OcrToken]]] = []
+        current = list(row[0])
+        start_x, reach = spans[id(row[0])]
+        for unit in row[1:]:
+            start, end = spans[id(unit)]
+            if any(reach <= mid <= start for mid in active):
+                segments.append((start_x, reach, current))
+                current, start_x = [], start
+            current.extend(unit)
+            reach = max(reach, end)
+        segments.append((start_x, reach, current))
+        for left, right, segment in segments:
+            crossing = any(left < mid < right for mid in mids)
+            entries.append((row_index, None if crossing else band,
+                            sum(mid < left for mid in mids), segment))
+    # Inside a band of text columns, read column by column. Upright lines are
+    # re-sorted by position later, so this order matters for tokens whose
+    # orientation was corrected (rotated scans), which keep the order given.
+    groups: list[list[OcrToken]] = []
+    emitted: set[int] = set()
+    for row_index, band, column, segment in entries:
+        if band is None:
+            groups.append(segment)
+        elif band not in emitted:
+            emitted.add(band)
+            members = sorted((entry for entry in entries if entry[1] == band), key=lambda entry: (entry[2], entry[0]))
+            groups.extend(entry[3] for entry in members)
+    return groups
+
+
+def text_column_bands(
+    gutters: list[tuple[float, float, float]],
+) -> list[tuple[float, float, list[float]]]:
+    """Group column gutters into bands ``(top, bottom, sorted gutter x)``.
+
+    Gutters sharing most of their vertical extent separate the columns of one
+    band; a page with three columns above and two below has two bands.
+    """
+    bands: list[tuple[float, float, list[float]]] = []
+    for mid, top, bottom in sorted(gutters, key=lambda item: (item[1], item[0])):
+        for index, (band_top, band_bottom, mids) in enumerate(bands):
+            overlap = min(bottom, band_bottom) - max(top, band_top)
+            if overlap >= 0.5 * min(bottom - top, band_bottom - band_top):
+                bands[index] = (min(top, band_top), max(bottom, band_bottom), sorted({*mids, mid}))
+                break
+        else:
+            bands.append((top, bottom, [mid]))
+    return bands
+
+
+def ocr_text_column_gutters(
+    tokens: list[OcrToken], page_bbox: BBox | None = None, page_rotation: int = 0,
+) -> list[tuple[float, float, float]]:
+    """Column gutters between flows of running text (see ``ocr_text_column_layout``)."""
+    return ocr_text_column_layout(tokens, page_bbox, page_rotation)[0]
+
+
+def ocr_text_column_layout(
+    tokens: list[OcrToken], page_bbox: BBox | None = None, page_rotation: int = 0,
+) -> tuple[list[tuple[float, float, float]], float]:
+    """Column gutters between flows of running text and the text tilt.
+
+    Returns ``(gutters, slope)``. Each gutter is ``(x_mid, y_top, y_bottom)``
+    validated by ``_validated_gutters``, expressed in the page frame
+    rectified by the engine-line tilt ``slope`` (dy/dx): a point ``(x, y)``
+    maps to ``(x + slope * y, y - slope * x)``. On a skewed scan a column
+    gutter is slanted in page coordinates but vertical in this frame; with
+    ``slope == 0`` the frame is the page itself. Only tokens carrying the
+    engine's line identity (Tesseract) produce gutters; for every other
+    engine, and on rotated pages, the result is empty. Used to order text
+    columns (T3-P10, T3-P18) and to reject prose columns read as a
+    borderless table (T3-P17).
+    """
+    visible = [token for token in tokens if token.text and token.bbox.width >= 0 and token.bbox.height >= 0]
+    if (page_rotation % 360 or not visible
+            or not all(isinstance(token, OcrToken) and not token.rotation % 360 for token in visible)
+            or not any(token.layout_line_id for token in visible)):
+        return [], 0.0
+    page_width, page_height = _page_size(visible, page_bbox)
+    boxes = {id(token): _virtual_bbox(token, page_bbox, page_width, page_height, 0) for token in visible}
+    rows, centers, spans, body, slope = _engine_rows(visible, boxes)
+    origin_x = page_bbox.x0 if page_bbox is not None else 0.0
+    origin_y = page_bbox.y0 if page_bbox is not None else 0.0
+    # Boxes are page-local; shift the rectified frame back to page coordinates.
+    shift_x = origin_x + slope * origin_y
+    shift_y = origin_y - slope * origin_x
+    gutters = [(mid + shift_x, top + shift_y, bottom + shift_y)
+               for mid, top, bottom in _validated_gutters(rows, centers, spans, body, page_width, slope)]
+    return gutters, slope
+
+
+def _engine_lines_mostly_vertical(tokens: list[OcrToken], boxes: dict[int, BBox]) -> bool:
+    """Whether most engine lines run top to bottom (text turned by 90°/270°).
+
+    Row grouping assumes horizontal engine lines. When the engine read a
+    turned page as vertical lines and no orientation correction applied,
+    the previous word-level grouping is kept.
+    """
+    lines: dict[str, list[OcrToken]] = {}
+    for token in tokens:
+        if token.layout_line_id:
+            lines.setdefault(token.layout_line_id, []).append(token)
+    shaped = [line for line in lines.values() if len(line) >= 3]
+    if not shaped:
+        return False
+    vertical = sum(
+        (max(boxes[id(t)].cy for t in line) - min(boxes[id(t)].cy for t in line))
+        > (max(boxes[id(t)].cx for t in line) - min(boxes[id(t)].cx for t in line))
+        for line in shaped
+    )
+    return vertical >= 0.6 * len(shaped)
+
+
+def _engine_rows(
+    tokens: list[OcrToken], boxes: dict[int, BBox],
+) -> tuple[list[list[list[OcrToken]]], list[float], dict[int, tuple[float, float]], float, float]:
+    """Join engine lines at the same (tilt-corrected) height into visual rows.
+
+    Returns the rows (engine lines ordered left to right), their vertical
+    centers, the horizontal span of every engine line, the body height and
+    the engine-line tilt. Centers and spans are measured in the frame
+    rectified by the tilt (``x + slope * y``, ``y - slope * x``), so column
+    gutters of a skewed scan are vertical (T3-P18).
+    """
+    by_id: dict[str, list[OcrToken]] = {}
+    units: list[list[OcrToken]] = []
+    for token in tokens:
+        if token.layout_line_id:
+            if token.layout_line_id not in by_id:
+                by_id[token.layout_line_id] = []
+                units.append(by_id[token.layout_line_id])
+            by_id[token.layout_line_id].append(token)
+        else:
+            units.append([token])
+    slope = _engine_line_slope(units, boxes)
+    heights = [max(boxes[id(token)].height - abs(slope) * boxes[id(token)].width, boxes[id(token)].height * 0.35)
+               for token in tokens if boxes[id(token)].height > 0]
+    body = median(heights) if heights else 10.0
+    tolerance = max(2.0, body * 0.65)
+    spans = {id(unit): (min(boxes[id(t)].x0 + slope * boxes[id(t)].cy for t in unit),
+                        max(boxes[id(t)].x1 + slope * boxes[id(t)].cy for t in unit)) for unit in units}
+    levels = {id(unit): median(boxes[id(t)].cy - slope * boxes[id(t)].cx for t in unit) for unit in units}
+
+    rows: list[list[list[OcrToken]]] = []
+    centers: list[float] = []
+    for unit in sorted(units, key=lambda item: (levels[id(item)], spans[id(item)][0])):
+        center = levels[id(unit)]
+        best_index = min(range(len(centers)), key=lambda index: abs(centers[index] - center), default=None)
+        if best_index is None or abs(centers[best_index] - center) > tolerance:
+            rows.append([unit])
+            centers.append(center)
+        else:
+            rows[best_index].append(unit)
+            centers[best_index] = median(levels[id(item)] for item in rows[best_index])
+    rows = [sorted(row, key=lambda item: spans[id(item)][0]) for row in rows]
+    return rows, centers, spans, body, slope
+
+
+def _validated_gutters(
+    rows: list[list[list[OcrToken]]],
+    centers: list[float],
+    spans: dict[int, tuple[float, float]],
+    body: float,
+    page_width: float,
+    slope: float = 0.0,
+) -> list[tuple[float, float, float]]:
+    """Return ``(x_mid, y_top, y_bottom)`` of column gutters between text flows.
+
+    A candidate is a gap of at least ``_GUTTER_MIN_GAP_HEIGHTS`` text heights
+    between two engine lines of running text in the same row. A gutter is
+    accepted when candidates sharing one empty vertical band occur in at least
+    ``_GUTTER_MIN_ROWS`` vertically contiguous rows; it applies only within
+    the vertical extent of those rows, so a table or a wide line elsewhere on
+    the page is never split.
+    """
+    def prose(unit: list[OcrToken]) -> bool:
+        start, end = spans[id(unit)]
+        words = sum(len(token.text.split()) for token in unit)
+        return words >= _PROSE_MIN_WORDS and end - start >= _PROSE_MIN_PAGE_WIDTH * page_width
+
+    candidates: list[tuple[float, float, float]] = []
+    for row, center in zip(rows, centers):
+        left = row[0]
+        for unit in row[1:]:
+            low, high = spans[id(left)][1], spans[id(unit)][0]
+            if high - low >= _GUTTER_MIN_GAP_HEIGHTS * body and prose(left) and prose(unit):
+                candidates.append((center, low, high))
+            if spans[id(unit)][1] >= spans[id(left)][1]:
+                left = unit
+
+    gutters: list[tuple[float, float, float]] = []
+    for center, low, high in sorted(candidates):
+        mid = (low + high) / 2.0
+        if any(top <= center <= bottom and abs(mid - existing) <= (high - low) / 2.0
+               for existing, top, bottom in gutters):
+            continue
+        support = sorted(item for item in candidates if item[1] <= mid <= item[2])
+        runs: list[list[tuple[float, float, float]]] = []
+        for item in support:
+            if runs and item[0] - runs[-1][-1][0] <= _GUTTER_MAX_ROW_GAP_HEIGHTS * body:
+                runs[-1].append(item)
+            else:
+                runs.append([item])
+        run = next(run for run in runs if run[0][0] <= center <= run[-1][0])
+        if len(run) < _GUTTER_MIN_ROWS:
+            continue
+        band_low = max(item[1] for item in run)
+        band_high = min(item[2] for item in run)
+        gutter_mid = (band_low + band_high) / 2.0
+        top, bottom = _extend_gutter(rows, centers, spans, gutter_mid, run[0][0], run[-1][0], body)
+        gutters.append((gutter_mid, top - 2.0 * body, bottom + 2.0 * body))
+    if abs(slope) > _MERGE_GUTTERS_MAX_SLOPE:
+        return gutters
+    return _merge_collinear_gutters(gutters, rows, centers, spans, body)
+
+
+# Gutter pieces are joined only on level text (|tilt| below ~0.3°). On a
+# deskewed scan the estimated tilt leaves a residue and the region layout is
+# fragile (title-sized lines from tilted boxes, T3-P31); joining there changed
+# region boundaries and lost one occurrence of a repeated paragraph (V10 p25).
+# The same bound defines "level text" for OCR title decisions (T3-P06): on
+# skewed OCR text, axis-aligned boxes are inflated by the tilt (T3-P35).
+LEVEL_TEXT_MAX_SLOPE = 0.005
+_MERGE_GUTTERS_MAX_SLOPE = LEVEL_TEXT_MAX_SLOPE
+
+
+def _merge_collinear_gutters(
+    gutters: list[tuple[float, float, float]],
+    rows: list[list[list[OcrToken]]],
+    centers: list[float],
+    spans: dict[int, tuple[float, float]],
+    body: float,
+) -> list[tuple[float, float, float]]:
+    """Join pieces of one column gutter validated separately (T3-P35).
+
+    Supporting rows are grouped by vertical contiguity, so a paragraph break
+    or a row of column headings splits one gutter into pieces at almost the
+    same x (V10 p52: x 211 at y 162–304 and 291–391). As separate gutters
+    they form separate column bands, or two nearly equal gutters in one band
+    (V10 p24: x 209 and 212), and lines of different columns end up in one
+    region. Two pieces whose x differ by at most two text heights are joined
+    when they overlap vertically, or when no engine line runs across the
+    gutter in the gap between them (a full-width line there marks a change of
+    layout and keeps them apart). The joined gutter keeps the x of the
+    longer piece.
+    """
+    def crossed(mid: float, top: float, bottom: float) -> bool:
+        return any(
+            top < center < bottom and any(spans[id(unit)][0] < mid < spans[id(unit)][1] for unit in row)
+            for row, center in zip(rows, centers)
+        )
+
+    merged: list[tuple[float, float, float]] = []
+    for mid, top, bottom in sorted(gutters, key=lambda item: (item[1], item[0])):
+        for index, (other_mid, other_top, other_bottom) in enumerate(merged):
+            if abs(mid - other_mid) > 2.0 * body:
+                continue
+            gap_top, gap_bottom = min(bottom, other_bottom), max(top, other_top)
+            keep = other_mid if other_bottom - other_top >= bottom - top else mid
+            if gap_top >= gap_bottom or not crossed(keep, gap_top, gap_bottom):
+                merged[index] = (keep, min(top, other_top), max(bottom, other_bottom))
+                break
+        else:
+            merged.append((mid, top, bottom))
+    return merged
+
+
+def _extend_gutter(
+    rows: list[list[list[OcrToken]]],
+    centers: list[float],
+    spans: dict[int, tuple[float, float]],
+    mid: float,
+    top: float,
+    bottom: float,
+    body: float,
+) -> tuple[float, float]:
+    """Grow a gutter's vertical extent over adjacent rows that leave it empty.
+
+    Column headings above the first prose row and short final lines below the
+    last one belong to the same flows. Growth stops at a row with an engine
+    line running across the gutter (a full-width title, a table), at a
+    vertical gap larger than the one allowed between supporting rows, or after
+    ``_GUTTER_MAX_EXTENSION_ROWS`` rows, so a table right below the columns
+    is never split.
+    """
+    order = sorted(range(len(rows)), key=lambda index: centers[index])
+    limit = _GUTTER_MAX_ROW_GAP_HEIGHTS * body
+
+    def clear(index: int) -> bool:
+        return not any(spans[id(unit)][0] < mid < spans[id(unit)][1] for unit in rows[index])
+
+    above = list(reversed([index for index in order if centers[index] < top]))
+    for index in above[:_GUTTER_MAX_EXTENSION_ROWS]:
+        if top - centers[index] > limit or not clear(index):
+            break
+        top = centers[index]
+    below = [index for index in order if centers[index] > bottom]
+    for index in below[:_GUTTER_MAX_EXTENSION_ROWS]:
+        if centers[index] - bottom > limit or not clear(index):
+            break
+        bottom = centers[index]
+    return top, bottom
+
+
+def _engine_line_slope(units: list[list[OcrToken]], boxes: dict[int, BBox]) -> float:
+    """Shared tilt (dy/dx) of engine text lines, else 0.
+
+    Tesseract word boxes are axis-aligned and carry no polygon, so the
+    polygon-based ``_dominant_slope`` never sees a tilt. The words of one
+    engine line follow its baseline; fit their centers instead. The same
+    agreement checks as ``_dominant_slope`` apply.
+    """
+    slopes = []
+    for unit in units:
+        if len(unit) < 4:
+            continue
+        xs = [boxes[id(token)].cx for token in unit]
+        ys = [boxes[id(token)].cy for token in unit]
+        height = median(boxes[id(token)].height for token in unit)
+        if max(xs) - min(xs) < 6.0 * max(height, 1.0):
+            continue
+        mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
+        spread_x = sum((x - mean_x) ** 2 for x in xs)
+        if spread_x <= 0:
+            continue
+        slopes.append(sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / spread_x)
+    if len(slopes) < 3:
+        return 0.0
+    middle = median(slopes)
+    spread = median(abs(value - middle) for value in slopes)
+    if not 0.005 <= abs(middle) <= 0.2 or spread > max(0.004, abs(middle) * 0.35):
+        return 0.0
+    return middle
+
+
 def _split_at_prose_gutter(groups: list[list[OcrToken]], boxes: dict[int, BBox]) -> list[list[OcrToken]]:
     """Split lines that cross the gutter between two prose columns.
 
@@ -598,6 +1075,14 @@ def dehyphenate_ocr_lines(lines: list[TextLine]) -> list[TextLine]:
 # §29 — Paragraph segmentation post-OCR
 # ---------------------------------------------------------------------------
 
+# Glyph-box variation between lines of one paragraph (about a descender's
+# depth), as a fraction of the median line height (T3-P20).
+_GAP_JITTER_RATIO = 0.2
+# Line box height over estimated type size beyond which boxes are inflated
+# by skew rather than by ascenders and descenders (T3-P20).
+_LEVEL_BOX_MAX_RATIO = 1.5
+
+
 def segment_ocr_paragraphs(lines: list[TextLine]) -> list[list[TextLine]]:
     """Group OCR ``TextLine`` objects into logical paragraphs (§29).
 
@@ -649,12 +1134,25 @@ def segment_ocr_paragraphs(lines: list[TextLine]) -> list[list[TextLine]]:
             gaps.append(gap)
     median_gap = median(gaps) if gaps else 0.0
     line_heights = [line.bbox.height for line in lines if line.bbox.height > 0]
-    absolute_gap = (median(line_heights) if line_heights else 10.0) * 0.75
-    gap_threshold = max(min(median_gap * 1.4, absolute_gap), 1.0)
+    typical_height = median(line_heights) if line_heights else 10.0
+    absolute_gap = typical_height * 0.75
+    # OCR boxes follow the glyphs: a line without ascenders or descenders is
+    # shorter, so the gap below it looks larger. That jitter is compensated
+    # per line on level text (missing descender, rule 1). Widening the
+    # threshold itself by a descender's depth merged real paragraphs of
+    # dense single-column scans, whose breaks are only ~1.5 pt wider than
+    # the line gap (V4 p129/p138, T3-P38).
+    relative_gap = median_gap * 1.4
+    gap_threshold = max(min(relative_gap, absolute_gap), 1.0)
 
     # Compute line widths for ragged-right detection.
     widths = [line.bbox.width for line in lines if line.bbox.width > 0]
     median_width = median(widths) if widths else 1.0
+    # Skewed boxes are much taller than their type size, estimated from the
+    # advance per character (about half an em).
+    advances = [line.bbox.width / len(line.text.strip()) for line in lines if len(line.text.strip()) >= 10]
+    type_size = 2.0 * median(advances) if advances else typical_height
+    level_text = typical_height <= _LEVEL_BOX_MAX_RATIO * type_size
     # Indent threshold: a step of >= 1 standard character width to the right.
     heights = [line.bbox.height for line in lines if line.bbox.height > 0]
     char_width_estimate = (median(heights) if heights else 10.0) * 0.6
@@ -678,8 +1176,15 @@ def segment_ocr_paragraphs(lines: list[TextLine]) -> list[list[TextLine]]:
             current_left = curr.bbox.x0
             continue
 
-        # Rule 1: large vertical gap.
-        gap = curr.bbox.y0 - prev.bbox.y1
+        # Rule 1: large vertical gap. On level text a box shorter than the
+        # typical line lacks descenders and ends above its text line; count
+        # the gap from where its descenders would end (at most a descender's
+        # depth). On a skewed scan box heights follow line widths instead.
+        missing_descender = 0.0
+        if level_text:
+            missing_descender = min(max(typical_height - prev.bbox.height, 0.0),
+                                    typical_height * _GAP_JITTER_RATIO)
+        gap = curr.bbox.y0 - prev.bbox.y1 - missing_descender
         if gap > gap_threshold:
             paragraphs.append(current_group)
             current_group = [curr]
