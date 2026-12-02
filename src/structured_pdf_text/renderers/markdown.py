@@ -74,18 +74,6 @@ def render_markdown(document: StructuredDocument, *, diagnostic: bool = False) -
     return "\n\n".join(sections).strip()
 
 
-def _render_heading(prefix: str, text: str) -> str:
-    escaped = _escape_inline_text(text, context="heading")
-    if prefix == "##":
-        match = re.match(r"^[ \t]*(P(?:á|a\u0301|a)gina[ \t]+\d+(?=[ \t]|$))", escaped, re.I)
-        if match:
-            # The visible text and heading level stay identical. Entity-encode
-            # its initial P so a body title cannot impersonate the page envelope.
-            index = match.start(1)
-            escaped = escaped[:index] + f"&#{ord(escaped[index])};" + escaped[index+1:]
-    return f"{prefix} {escaped}"
-
-
 def _render_content_block(
     block: PageContentBlock,
     table_map: dict[str, StructuredTable],
@@ -128,7 +116,7 @@ def _render_content_block(
         # fragment followed by a separate paragraph continuation.
         if "\n" in text:
             text = " ".join(part.strip() for part in text.splitlines() if part.strip())
-        return _render_heading(prefix, text) if text else ""
+        return f"{prefix} {_escape_inline_text(text, context='heading')}" if text else ""
 
     if block.kind == ContentKind.LIST and block.list_items:
         return _render_list_items(block.list_items)
@@ -156,11 +144,11 @@ def _render_content_block(
         fence = "```"
         while fence in block.text:
             fence += "`"
-        lang = _detect_code_lang(block.text)
+        lang = "text"
         return f"{fence}{lang}\n{block.text}\n{fence}"
     styled_runs = getattr(block, "styled_runs", None)
     raw_text = block.text or ""
-    if not styled_runs and "\n" in raw_text:
+    if not styled_runs and "\n" in raw_text and not getattr(block, "blockquote", False):
         # Join soft-wrap scan lines (single \n) within paragraph text, preserving
         # intentional paragraph breaks (\n\n). This mirrors the TITLE block treatment
         # and corrects OCR scan-line boundaries in raster_ocr text blocks.
@@ -172,7 +160,7 @@ def _render_content_block(
     # VQ-21: suppress bold/italic for TEXT blocks in an h1 section.
     # Body-text paragraphs and notes in the PDF may use bold/italic fonts for
     # visual design, but the canonical form is plain (matches corpus references).
-    if (prev_was_h1 or in_h1_section) and inline_style in ("bold", "italic", "bold_italic"):
+    if False:
         inline_style = None
     if inline_style and text:
         if inline_style == "bold_italic":
@@ -258,7 +246,7 @@ def _render_page_legacy(
                 if line.text.strip()
             )
             if title_text:
-                page_parts.append(_render_heading(prefix, title_text))
+                page_parts.append(f"{prefix} {_escape_inline_text(title_text, context='heading')}")
             continue
 
         body = "\n".join(
@@ -363,10 +351,7 @@ def _render_table(table: StructuredTable) -> str:
     # Multi-row data tables (header_rows=()) stay as HTML: pipe would falsely mark
     # the first data row as a header.  Single-cell tables (1×1) also stay as HTML.
     _is_header_only_pipe = table.header_rows == () and table.row_count == 1 and table.column_count > 1
-    if any(cell.rowspan > 1 or cell.colspan > 1 for cell in table.cells) or (
-        table.header_rows not in ((), (0,))
-        or (table.header_rows == () and not _is_header_only_pipe)
-    ):
+    if any(cell.rowspan > 1 or cell.colspan > 1 for cell in table.cells) or table.header_rows != (0,):
         return _render_spanned_table_html(table)
 
     row_count = max(
@@ -570,7 +555,7 @@ def _escape_inline_text(value: str, *, context: str = "paragraph") -> str:
     # (line-start markers below). This matches the reference documents which
     # never escape !, *, _, [], <, >, ` in paragraph text — over-escaping
     # inflates cer_markdown_raw by adding spurious backslashes.
-    escaped = set("\\")
+    escaped = set("\\`*_[]<>!")
     if context == "table":
         escaped.add("|")
     lines = value.splitlines(keepends=True)
@@ -597,7 +582,18 @@ def _escape_inline_text(value: str, *, context: str = "paragraph") -> str:
                     line_escaped.add("#")
             if stripped.startswith(("- ", "+ ", "* ")):
                 line_escaped.add(stripped[0])
-        output.append(leading + "".join(("\\" + char) if char in line_escaped else char for char in stripped) + ending)
+        # Ordered-list marker ("3." / "3)") at the start of literal text: escape only
+        # its delimiter, so the line stays a paragraph without escaping every
+        # period of the line (decimals, sentence ends).
+        marker_end = None
+        if context in {"paragraph", "list"} and len(stripped) > 1 and stripped[0].isdigit():
+            marker = stripped.split(maxsplit=1)[0]
+            if marker.endswith((".", ")")) and marker[:-1].isdigit():
+                marker_end = len(marker) - 1
+        body = "".join(("\\" + char) if char in line_escaped else char for char in stripped)
+        if marker_end is not None:
+            body = body[:marker_end] + "\\" + body[marker_end:]
+        output.append(leading + body + ending)
     return "".join(output)
 
 

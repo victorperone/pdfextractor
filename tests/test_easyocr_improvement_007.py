@@ -217,15 +217,14 @@ def test_direct_currency_verification_uses_the_actual_clockwise_correction():
 
 @pytest.mark.parametrize('title',['Página 080 | OCR de texto','Pagina 80','página 080 - teste'])
 def test_body_page_title_does_not_impersonate_a_page_delimiter(title):
-    from structured_pdf_text.renderers.markdown import _render_heading
+    from structured_pdf_text.renderers.markdown import _render_page_section
     from structured_pdf_text.evaluation.reference_inputs import document_pages
     from structured_pdf_text.evaluation.markdown_syntax import markdown_tokens
-    heading=_render_heading('##',title)
-    text='## Página 80\n\n'+heading+'\n\nTexto real.'
-    assert set(document_pages(text))=={80}
+    section=_render_page_section(79,['## '+title,'Texto real.'])
+    assert set(document_pages(section))=={80}
+    heading=section.split('\n\n')[1]
     inline=next(t for t in markdown_tokens(heading) if t.type=='inline')
     assert ''.join(t.content for t in inline.children)==title
-    assert _render_heading('###',title).startswith('### '+title)
 
 
 def test_geometry_confidence_does_not_make_a_reliable_identifier_weak():

@@ -8,6 +8,8 @@ Covers:
 """
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -1985,7 +1987,8 @@ _PIPELINE_LINES = [
 @pytest.mark.parametrize("ocr", [False, True], ids=["native", "ocr"])
 def test_corpus_wording_and_technical_lines_survive_the_pipeline(ocr, preserve):
     markdown = _pipeline_markdown([[(text, ocr) for text in _PIPELINE_LINES]], preserve_headers_footers=preserve)
-    assert _body_lines(markdown) == _PIPELINE_LINES
+    # Visible text (Markdown escapes removed) is preserved line by line.
+    assert [re.sub(r"\\(.)", r"\1", line) for line in _body_lines(markdown)] == _PIPELINE_LINES
 
 
 @pytest.mark.parametrize("preserve", [False, True], ids=["not-preserved", "preserved"])

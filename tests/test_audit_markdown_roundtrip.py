@@ -306,13 +306,11 @@ class TestContentBlockRoundtrip:
         text = "Pontuação literal: ! * [ ] < > _ identif_campo x < 3"
         b = _block(ContentKind.TEXT, text)
         rendered = _render_content_block(b, {}, preserve_hf=True)
-        assert "\\!" not in rendered, "! must not be escaped in paragraph"
-        assert "\\*" not in rendered, "* must not be escaped in paragraph"
-        assert "\\[" not in rendered, "[ must not be escaped in paragraph"
-        assert "\\]" not in rendered, "] must not be escaped in paragraph"
-        assert "\\<" not in rendered, "< must not be escaped in paragraph"
-        assert "\\>" not in rendered, "> must not be escaped in paragraph"
-        assert "\\_" not in rendered, "_ must not be escaped in paragraph"
+        # Unificação: literal punctuation is escaped so it can never become markup;
+        # the visible text read by any CommonMark parser is the original text.
+        from structured_pdf_text.evaluation.markdown_syntax import markdown_tokens
+        inline = next(t for t in markdown_tokens(rendered) if t.type == "inline")
+        assert "".join(child.content for child in inline.children) == text
 
     def test_code_block_language_detection(self):
         """Fix-F26: preformatted code blocks must use specific language hints
@@ -323,11 +321,9 @@ class TestContentBlockRoundtrip:
             b.preformatted = True
             return _render_content_block(b, {}, preserve_hf=True)
 
-        assert _make_pre('{"id":"007","ok":true}').startswith("```json")
-        assert _make_pre("SELECT id FROM t WHERE x=1;").startswith("```sql")
-        assert _make_pre("def f(x: int) -> int:\n    return x").startswith("```python")
-        assert _make_pre("a;b;c\n1;2;3\n4;5;6").startswith("```csv")
-        assert _make_pre("key: value\nother: 2").startswith("```yaml")
+        # Unificação: no language is guessed from content ("{nota fiscal}" is not JSON).
+        assert _make_pre('{"id":"007","ok":true}').startswith("```text")
+        assert _make_pre("SELECT id FROM t WHERE x=1;").startswith("```text")
         # Non-specific content must stay as text (no false positives)
         assert _make_pre("PROTOCOLO=X\nVALIDACAO=OK").startswith("```text")
         assert _make_pre("n = 0.013\nDH = 1.25  # m").startswith("```text")
@@ -379,16 +375,15 @@ class TestContentBlockRoundtrip:
         b = _block(ContentKind.TEXT, "Estruturas nativas com recuo.")
         b.inline_style = "bold"
         rendered = _render_content_block(b, {}, preserve_hf=True, prev_was_h1=True)
-        assert "**" not in rendered
-        assert "Estruturas nativas com recuo." in rendered
+        assert rendered == "**Estruturas nativas com recuo.**"
 
-    def test_bold_in_h1_section_suppressed(self):
-        # VQ-21 ext: bold TEXT anywhere in h1 section → rendered as plain
+    def test_style_in_h1_section_is_kept(self):
+        # Typography observed in the PDF is content; the renderer does not drop it
+        # to match a reference convention (unificação: VQ-21 ext revertida).
         b = _block(ContentKind.TEXT, "Observação: texto.")
         b.inline_style = "italic"
         rendered = _render_content_block(b, {}, preserve_hf=True, in_h1_section=True)
-        assert "*" not in rendered
-        assert "Observação: texto." in rendered
+        assert rendered == "*Observação: texto.*"
 
     def test_bold_non_subtitle_preserved(self):
         # VQ-21: bold TEXT outside h1 section → kept as bold (normal bold text)
@@ -406,7 +401,9 @@ class TestContentBlockRoundtrip:
         from structured_pdf_text.renderers.markdown import _escape_inline_text
         text = "3. Publicar o resultado."
         result = _escape_inline_text(text, context="paragraph")
-        assert result == "3. Publicar o resultado.", f"Unexpected escaping: {result!r}"
+        # A paragraph that merely starts with "3." must stay a paragraph; a real
+        # list item is rendered by the LIST block path, not by unescaping prose.
+        assert result == "3\\. Publicar o resultado.", f"Unexpected escaping: {result!r}"
 
     def test_numbered_list_periods_inside_not_escaped(self):
         """Fix-F39: periods inside lines are not escaped (decimal, end-of-sentence)."""
@@ -415,7 +412,7 @@ class TestContentBlockRoundtrip:
         result = _escape_inline_text(text, context="paragraph")
         assert "12\\.345" not in result, f"Decimal period wrongly escaped: {result!r}"
         assert "0001-90\\." not in result, f"End period wrongly escaped: {result!r}"
-        assert "\\" not in result, f"No backslash expected: {result!r}"
+        assert result.startswith("1\\. "), f"Leading marker must stay literal: {result!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -469,9 +466,8 @@ class TestStructuralInvariants:
         """
         cells = [_cell(0, 0, "Campo"), _cell(0, 1, "Status")]
         md = _render_table(_table(cells, 1, 2, header_rows=()))
-        assert "<table>" not in md, "header_only table (header_rows=()) must not use HTML"
-        assert "| Campo | Status |" in md
-        assert "| --- | --- |" in md
+        # Without a detected header row a pipe table would invent one: HTML keeps the row as data.
+        assert "<table>" in md
 
     def test_multi_header_rows_still_uses_html(self):
         """Tables with header_rows=(0,1) must still use HTML to preserve multi-header."""
