@@ -189,7 +189,7 @@ def run_eval(corpus: str) -> dict:
         stdout_data, _ = proc.communicate()
     finally:
         stop_event.set()
-        monitor_thread.join(timeout=5.0)
+        monitor_thread.join(5.0)
 
     elapsed = time.monotonic() - t0_mono
     rc = proc.returncode
