@@ -362,6 +362,29 @@ def complete_borderless_cells(tables: list[StructuredTable], regions: list[Layou
                 claimed.update(id(t) for t in cell.tokens)
 
 
+def _wraps_inside_inner_cell(
+    groups: list[_CellGroup] | tuple[_CellGroup, ...],
+    above: tuple[_CellGroup, ...],
+    tolerance: float,
+) -> bool:
+    """Whether a one-group line continues an inner cell of the row above.
+
+    The continuation starts where a word of the row above starts, but not at
+    the row's left edge, and ends before the row's next cell group.
+    """
+    if len(groups) != 1 or len(above) < 2:
+        return False
+    box = groups[0].bbox
+    starts = sorted(token.bbox.x0 for group in above for token in group.tokens) or [group.bbox.x0 for group in above]
+    if abs(box.x0 - starts[0]) <= tolerance:
+        return False
+    anchor = next((start for start in starts[1:] if abs(box.x0 - start) <= tolerance), None)
+    if anchor is None:
+        return False
+    following = [group.bbox.x0 for group in above if group.bbox.x0 > anchor + tolerance]
+    return not following or box.x1 <= min(following) + tolerance
+
+
 def _candidates(region: LayoutRegion) -> list[_Candidate]:
     """Segment *region* into table-candidate runs and classify each.
 
@@ -402,10 +425,16 @@ def _candidates(region: LayoutRegion) -> list[_Candidate]:
     # description word that spills to a second line) rather than a run-breaker.
     # Only the FIRST consecutive 1-group line qualifies; a second consecutive
     # 1-group line indicates paragraph text, not a wrapped cell, and breaks the run.
+    # A wrapped cell stays inside its own column: it starts under an inner word
+    # of the row above and ends before that row's next cell. A line starting at
+    # the row's left edge (a caption between two tables, a title or label above
+    # a table) is not a wrapped cell.
     continuation_height = max(5.0, typical_height * 1.5)
+    alignment_tolerance = max(2.0, typical_height * 0.75)
     runs: list[list[tuple[TextLine, tuple[_CellGroup, ...]]]] = []
     current: list[tuple[TextLine, tuple[_CellGroup, ...]]] = []
     previous: TextLine | None = None
+    previous_groups: tuple[_CellGroup, ...] = ()
     consecutive_continuations: int = 0
     for line in lines:
         groups = _cell_groups(line, gap_threshold)
@@ -417,6 +446,7 @@ def _candidates(region: LayoutRegion) -> list[_Candidate]:
             and previous is not None
             and line.bbox.y0 - previous.bbox.y1 <= continuation_height
             and consecutive_continuations < 1
+            and _wraps_inside_inner_cell(groups, previous_groups, alignment_tolerance)
         )
         if len(groups) >= 2:
             consecutive_continuations = 0
@@ -431,6 +461,7 @@ def _candidates(region: LayoutRegion) -> list[_Candidate]:
         if len(groups) >= 2:
             current.append((line, groups))
         previous = line
+        previous_groups = tuple(groups)
     if len(current) >= 3:
         runs.append(current)
 

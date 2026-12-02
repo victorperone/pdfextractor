@@ -265,3 +265,31 @@ def test_wcc06_two_consecutive_1group_breaks_run():
         assert max_run_len <= 6, (
             f"Expected max 4 lines per run (two 1-group lines must break), got {max_run_len}"
         )
+
+
+# ---------------------------------------------------------------------------
+# WCC-07: a caption at the table's left edge is not a wrapped cell
+# ---------------------------------------------------------------------------
+
+def test_wcc07_left_edge_caption_between_stacked_tables_breaks_the_run():
+    """A one-group line starting at the row's left edge (a caption such as
+    "Table B: services" between two stacked tables) is not a wrapped cell:
+    the two tables stay separate runs. A wrap under an inner word of the row
+    above still continues the run (WCC-01)."""
+    lh = 12.0
+    rows: list[TextLine] = []
+    for i in range(3):
+        merged, _ = _data_row(50.0 + i * 16.0, lh)
+        rows.append(merged)
+    caption_y = 50.0 + 3 * 16.0
+    rows.append(_line([_token("Tabela", 57, caption_y, 95, caption_y + lh),
+                       _token("B:", 98, caption_y, 110, caption_y + lh),
+                       _token("serviços", 113, caption_y, 165, caption_y + lh)], caption_y, caption_y + lh))
+    for i in range(3):
+        merged, _ = _data_row(caption_y + 16.0 + i * 16.0, lh)
+        rows.append(merged)
+
+    candidates = _candidates(_region(rows))
+
+    assert len(candidates) == 2
+    assert all(len(candidate.lines) == 3 for candidate in candidates)
