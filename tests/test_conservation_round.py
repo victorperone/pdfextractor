@@ -441,12 +441,36 @@ def test_figure_block_wins_prose_conflict_without_markdown_duplication() -> None
     assert render_markdown(document).count("rótulo da figura") == 1
 
 
-def test_lane_ids_canonicalize_without_double_ownership() -> None:
-    """lane-1 and lane-2 sub-lines of line-5 must not each grant ownership."""
+def test_pieces_of_a_line_split_at_a_gutter_each_keep_their_block() -> None:
+    """A line read across a column gutter is split into pieces, one per column.
+
+    Each piece's text lives only in its own column's block, so the pieces do not
+    compete for ownership: dropping one would silently lose its text.
+    """
+    ln = _line("fim da coluna A início da coluna B", BBox(0, 10, 400, 25), "line-5")
+    left = _line("fim da coluna A", BBox(0, 10, 180, 25), "line-5:lane-0")
+    right = _line("início da coluna B", BBox(220, 10, 400, 25), "line-5:lane-1")
+    page = _page_with_lines(ln)
+    block_a = _block("page-1:block-1", ["line-5:lane-0"], [left])
+    block_b = _block("page-1:block-2", ["line-5:lane-1"], [right])
+
+    blocks, summary, _ = record_content_conservation(page, [block_a, block_b])
+
+    kept = {b.block_id: b.text for b in blocks if not b.suppressed}
+    assert kept["page-1:block-1"] == "fim da coluna A"
+    assert kept["page-1:block-2"] == "início da coluna B"
+    assert summary.duplicate_claims_detected == 0
+    assert summary.duplicate_assignment_count == 0
+    assert summary.unaccounted_lines == 0
+    assert summary.rendered_lines == 1
+
+
+def test_the_same_line_piece_claimed_twice_keeps_one_owner() -> None:
+    """The same piece of line-5 must not grant ownership to two blocks."""
     ln = _line("texto com lanes", BBox(0, 10, 200, 25), "line-5")
     page = _page_with_lines(ln)
     block_a = _block("page-1:block-1", ["line-5:lane-1"], [ln])
-    block_b = _block("page-1:block-2", ["line-5:lane-2"], [ln])
+    block_b = _block("page-1:block-2", ["line-5:lane-1"], [ln])
 
     blocks, summary, _ = record_content_conservation(page, [block_a, block_b])
 

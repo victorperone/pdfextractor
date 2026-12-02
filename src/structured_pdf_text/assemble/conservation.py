@@ -197,15 +197,20 @@ def record_content_conservation(
     # is kept for diagnostic truthfulness in case a pathological input slips
     # through (e.g. a block whose line_ids were not reachable via accepted_map).
     duplicate_assignment_count = 0
+    recorded_claims: set[str] = set()
 
     for block in blocks:
         disposition, reason = _block_disposition(block)
-        block_line_ids = {_canonical_line_id(line_id) for line_id in block.line_ids}
-        for line_id in block_line_ids:
+        for claim in dict.fromkeys(block.line_ids):
+            line_id = _canonical_line_id(claim)
             if line_id not in accepted_map:
                 continue
-            if line_id in records:
+            if claim in recorded_claims:
                 duplicate_assignment_count += 1
+                continue
+            recorded_claims.add(claim)
+            if line_id in records:
+                # Another piece of the same source line already accounts for it.
                 continue
             records[line_id] = ContentDispositionRecord(
                 line_id=line_id,
@@ -397,13 +402,17 @@ def _resolve_duplicate_ownership(
             _rebuild_block_from_lines(block, unique_ids, accepted_map)
 
     # First pass: collect claimants and choose the semantic owner explicitly.
+    # A claim is the visual line a block holds. Pieces of one source line split
+    # at a column gutter (``…:lane-k``) carry different text, each held only by
+    # its own block, so they never compete; only the same piece claimed twice
+    # does. Ownership of the source line itself is still recorded once.
     claimants: dict[str, list[tuple[int, int, int, PageContentBlock]]] = {}
     for block_index, block in enumerate(blocks):
         for lid in block.line_ids:
             canonical = _canonical_line_id(lid)
             if canonical not in accepted_map:
                 continue
-            claimants.setdefault(canonical, []).append(
+            claimants.setdefault(lid, []).append(
                 (
                     _ownership_priority(block),
                     -accepted_order.get(canonical, len(accepted_order)),
@@ -412,9 +421,9 @@ def _resolve_duplicate_ownership(
                 )
             )
 
-    owner_by_line: dict[str, str] = {}
-    for canonical, candidates in claimants.items():
-        owner_by_line[canonical] = max(candidates, key=lambda item: item[:3])[3].block_id
+    owner_by_claim: dict[str, str] = {}
+    for claim, candidates in claimants.items():
+        owner_by_claim[claim] = max(candidates, key=lambda item: item[:3])[3].block_id
 
     # Second pass: strip duplicate claims and rebuild affected blocks.
     claims_detected = intra_block_duplicates
@@ -423,7 +432,7 @@ def _resolve_duplicate_ownership(
         losing_lids = [
             lid for lid in block.line_ids
             if _canonical_line_id(lid) in accepted_map
-            and owner_by_line.get(_canonical_line_id(lid)) != block.block_id
+            and owner_by_claim.get(lid) != block.block_id
         ]
         if not losing_lids:
             continue
