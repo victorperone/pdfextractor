@@ -8,6 +8,7 @@ supplemental audit.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from types import SimpleNamespace
 
@@ -236,9 +237,38 @@ def test_block_above_and_left_precedes_block_below_right():
     title = _region("t", BBox(43, 169, 137, 182))
     table = _region("x", BBox(318, 221, 536, 296))
     assert _region_pair_score(title, table, None) > 0
+
+
+def _ordered_region(region_id, box, order):
+    line = TextLine(tokens=[_token("texto", box)], bbox=box, baseline=Baseline(y=box.y1),
+                    direction=WritingDirection.LEFT_TO_RIGHT, native_order_min=order, native_order_max=order)
+    return _region(region_id, box, [line])
+
+
+def test_block_above_right_of_a_lower_block_leans_first_but_yields_to_column_flow():
+    # Above-right versus below-left, with no horizontal overlap: with no other
+    # evidence the upper block reads first, but only weakly (less than the +4 of
+    # "wholly above and to the left"), so other evidence can still decide.
     upper_right = _region("b1", BBox(310, 100, 540, 200))
     lower_left = _region("a2", BBox(40, 400, 280, 500))
-    assert _region_pair_score(upper_right, lower_left, None) == 0
+    score = _region_pair_score(upper_right, lower_left, None)
+    assert 0 < score < 4
+    assert _region_pair_score(lower_left, upper_right, None) == -score
+    # Columns read down before across: a consistent native flow that puts the
+    # lower-left block first still overturns the weak preference.
+    upper_right = _ordered_region("b1", BBox(310, 100, 540, 200), order=20)
+    lower_left = _ordered_region("a2", BBox(40, 400, 280, 500), order=10)
+    assert _region_pair_score(upper_right, lower_left, 1.0) < 0
+
+
+def test_short_region_above_right_of_the_body_is_not_pushed_after_it_by_its_kind():
+    # A stamp or seal recognised as a figure sits above and to the right of the
+    # text that follows it. Kind priority alone would put the text first; the
+    # clear vertical gap must win over that tie-breaker.
+    stamp = dataclasses.replace(_region("s", BBox(400, 90, 540, 130)), kind=RegionKind.FIGURE)
+    body = _region("b", BBox(40, 150, 380, 400))
+    assert _region_pair_score(stamp, body, None) > 0
+    assert _region_pair_score(body, stamp, None) < 0
 
 
 def _block(**kwargs):
