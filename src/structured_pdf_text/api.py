@@ -11,7 +11,7 @@ import math
 import re
 import time
 from uuid import uuid4
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -477,6 +477,7 @@ class PdfTextExtractor:
 
                 ocr_tokens: list[OcrToken] = []
                 page_ocr_failed = False
+                page_ocr_abstained = False
                 blank_page_ocr = False
                 ocr_lines: list[TextLine] = []
                 unmatched_ocr_lines: list[TextLine] = []
@@ -484,6 +485,9 @@ class PdfTextExtractor:
                 fusion = None
                 local_fusion_decisions: list[dict[str, Any]] = []
                 ocr_image = None
+                # Angle by which the engine straightened the page it read; the
+                # page OCR observations are in that frame (005-P1-02).
+                page_raster_angle = 0.0
                 ocr_passes_total = None
                 ocr_batches_total = None
                 ocr_table_tokens = 0
@@ -628,6 +632,8 @@ class PdfTextExtractor:
                                         native_page.bbox,
                                         **page_kwargs,
                                     )
+                                    page_ocr_abstained = not ocr_tokens and _engine_rejected_all_evidence(self.ocr_engine)
+                                    page_raster_angle = _page_raster_alignment(self.ocr_engine).page_angle(self.ocr_engine)
                                     if self.config.ocr_tiling and _backend_supports(self.ocr_engine, "recognition"):
                                         ocr_tokens, ocr_tile_stats = recognize_page_with_tiles(
                                             self.ocr_engine,
@@ -786,9 +792,14 @@ class PdfTextExtractor:
                     warnings.append(
                         "OCR produced no tokens for a visually blank page"
                         if blank_page_ocr else
+                        "OCR engine admission policy rejected every page observation as non-text"
+                        if page_ocr_abstained else
                         "OCR completed successfully but produced no usable tokens for an OCR-primary page"
                     )
-                    if not blank_page_ocr:
+                    # An engine that read the page and judged all it saw to be
+                    # shapes, not text, answered the request: the empty page
+                    # is its result, not a missing one.
+                    if not blank_page_ocr and not page_ocr_abstained:
                         partial_reasons.append("ocr_no_text")
 
                 if region_ocr_requested and not isinstance(self.ocr_engine, OCRPageFacade):
@@ -1003,6 +1014,11 @@ class PdfTextExtractor:
                 # Reuse the OCR raster already rendered for authorized work;
                 # this neither schedules OCR nor renders a native-only page.
                 table_structure_image = ocr_image if ocr_image is not None else rendered_page
+                if page_raster_angle and table_structure_image is not None:
+                    # Find grids in the frame of the page OCR observations.
+                    table_structure_image = _page_raster_alignment(self.ocr_engine).align(
+                        table_structure_image, page_raster_angle,
+                    )
                 _should_run_visual = (
                     self.config.enable_tables
                     and table_structure_image is not None
@@ -1095,6 +1111,7 @@ class PdfTextExtractor:
                         _visual_candidates.extend(detect_ocr_track_tables(
                             native_page, regions, table_structure_image,
                             tables + _visual_candidates,
+                            text_columns=getattr(self.ocr_engine, "text_column_policy", None),
                         ))
                     except FatalExtractionError:
                         raise
@@ -1124,7 +1141,10 @@ class PdfTextExtractor:
                     if not keep:
                         continue
                     try:
-                        refined = _refine_visual_table_ocr(
+                        # The refinement re-reads the table from the source
+                        # raster, whose frame the aligned grid no longer
+                        # shares; the cells keep the page OCR (005-P1-02).
+                        refined = None if page_raster_angle else _refine_visual_table_ocr(
                             engine=self.ocr_engine,
                             page_image=table_structure_image,
                             page=native_page,
@@ -1256,6 +1276,7 @@ class PdfTextExtractor:
                             complexity=complexity,
                             table_ocr_overrides=table_ocr_overrides,
                             figure_ocr_bindings=figure_ocr_bindings,
+                            text_columns=getattr(self.ocr_engine, "text_column_policy", None),
                         )
                     elif not use_ocr_as_primary and (unmatched_ocr_lines or figure_ocr_bindings):
                         _append_hybrid_ocr_regions(
@@ -1268,9 +1289,14 @@ class PdfTextExtractor:
                             complexity=complexity,
                             table_ocr_overrides=table_ocr_overrides,
                             figure_ocr_bindings=figure_ocr_bindings,
+                            page_raster_primary=raster_primary and page_ocr_requested,
+                            text_columns=getattr(self.ocr_engine, "text_column_policy", None),
                         )
                     if ocr_tokens:
-                        regions = reconstruct_ocr_layout(regions, native_page.bbox)
+                        regions = reconstruct_ocr_layout(
+                            regions, native_page.bbox, page_index=page_index,
+                            text_columns=getattr(self.ocr_engine, "text_column_policy", None),
+                        )
                 except FatalExtractionError:
                     raise
                 except Exception as exc:
@@ -1349,6 +1375,13 @@ class PdfTextExtractor:
                         ocr_outcome = "success"
                         ocr_degraded = False
                         ocr_degraded_reasons = []
+                elif page_ocr_requested and page_ocr_abstained:
+                    # The engine read the page and its admission policy judged
+                    # every observation a shape, not text (V10 seals, charts):
+                    # an empty page is the answer, not a degraded read.
+                    ocr_outcome = "no_text"
+                    ocr_degraded = False
+                    ocr_degraded_reasons = []
                 else:
                     ocr_outcome = "degraded"
                     ocr_degraded = True
@@ -2629,6 +2662,27 @@ def _safe_complexity_scale(
     return low
 
 
+def _page_raster_alignment(engine: Any) -> Any:
+    """The engine's page raster alignment policy (legacy: never aligns)."""
+    from .ocr.pipeline.raster_alignment import LEGACY_PAGE_RASTER_ALIGNMENT_POLICY
+
+    return getattr(engine, "page_raster_alignment_policy", None) or LEGACY_PAGE_RASTER_ALIGNMENT_POLICY
+
+
+def _engine_rejected_all_evidence(engine: Any) -> bool:
+    """Whether the engine's last call observed evidence and admitted none of it.
+
+    The engine-owned admission policy (``ocr.pipeline.policies``) rejects
+    observations that are shapes rather than text, with a recorded reason per
+    token. A call that failed, or that observed nothing, is not an abstention.
+    """
+    result = getattr(engine, "last_result", None)
+    counters = getattr(result, "counters", None)
+    if not isinstance(counters, Mapping) or getattr(result, "failures", None):
+        return False
+    return bool(counters.get("observed_tokens")) and not counters.get("admitted_tokens")
+
+
 def _is_visually_blank(image: Any) -> bool:
     """Conservatively identify an almost uniform white raster page."""
     try:
@@ -2752,6 +2806,10 @@ def _failed_page(page_index: int, exc: Exception, elapsed_ms: float) -> Structur
     )
 
 
+# Same raster-dominance bound used by ``_is_raster_primary_candidate``.
+_PAGE_SIZED_FIGURE_COVERAGE = 0.75
+
+
 def _append_hybrid_ocr_regions(
     regions: list[LayoutRegion],
     tables: list[Any],
@@ -2762,8 +2820,20 @@ def _append_hybrid_ocr_regions(
     complexity: Any,
     table_ocr_overrides: dict[str, tuple[list[Any], list[OcrToken]]] | None = None,
     figure_ocr_bindings: list[tuple[BBox, list[TextLine], list[OcrToken]]] | None = None,
+    page_raster_primary: bool = False,
+    text_columns: Any = None,
 ) -> None:
-    """Attach unmatched OCR to tables/remaining body without duplicating regions."""
+    """Attach unmatched OCR to tables/remaining body without duplicating regions.
+
+    ``page_raster_primary`` marks a raster-dominant page whose page OCR was
+    requested because the raster *is* the page. A figure region covering
+    almost the whole page then stands for the page image itself, so it must
+    not swallow the page OCR (T3-P01 in the Tesseract branch); smaller figures
+    keep their ownership.
+
+    An engine's ``text_columns`` policy (``ocr.pipeline.text_columns``) may
+    split a line that runs across several figures before figure ownership.
+    """
     remaining = list(unmatched_lines)
     for table in tables:
         if table.method != TableMethod.VISUAL_MODEL or not table.page_fragments:
@@ -2795,15 +2865,32 @@ def _append_hybrid_ocr_regions(
         table_region.layout_confidence = table.confidence
         table_region.ocr_tokens = table_tokens
         regions.append(table_region)
-        remaining = [line for line in remaining
-                     if not (_line_in_box(line, table_bbox) and _line_in_table_cells(line, table))]
+        claimed = [line for line in remaining
+                   if _line_in_box(line, table_bbox) and _line_in_table_cells(line, table)]
+        claimed_ids = {id(line) for line in claimed}
+        remaining = [line for line in remaining if id(line) not in claimed_ids]
+        if text_columns is not None:
+            # A prose line joined with the cell row beside it leaves with the
+            # row; the engine's policy returns the prose observations clear of
+            # the table box (006-P0-01).
+            def owned(token: Any, table: Any = table, table_bbox: BBox = table_bbox) -> bool:
+                return _line_in_box(token, table_bbox) or _point_in_cells(table, token.bbox.cx, token.bbox.cy)
+
+            for line in claimed:
+                remaining.extend(text_columns.release_unowned(line, list(unmatched_tokens), owned,
+                                                              page_index, page_bbox))
 
     # OCR from a region already classified as a figure must never fall through
     # into the page's body-text supplement. A figure refinement can be rejected
     # by the conservation gate, while its initial region OCR remains useful as
     # diagnostic evidence on the figure itself.
     figure_boxes: list[BBox] = [
-        region.bbox for region in regions if region.kind == RegionKind.FIGURE
+        region.bbox for region in regions
+        if region.kind == RegionKind.FIGURE
+        and not (
+            page_raster_primary
+            and region.bbox.area >= _PAGE_SIZED_FIGURE_COVERAGE * max(page_bbox.area, 1.0)
+        )
     ]
     for index, (figure_bbox, figure_lines, figure_tokens) in enumerate(
         figure_ocr_bindings or (),
@@ -2821,6 +2908,34 @@ def _append_hybrid_ocr_regions(
         existing.ocr_lines = list(figure_lines)
         existing.ocr_tokens = list(figure_tokens)
         remaining = [line for line in remaining if not _line_in_box(line, figure_bbox)]
+
+    # A row reconstructed across several figures (one image per column) is
+    # split per figure first, so each figure owns its own column lines.
+    if text_columns is not None and remaining and len(figure_boxes) >= 2:
+        remaining = text_columns.confine_to_boxes(
+            remaining, list(unmatched_tokens), figure_boxes, page_index, page_bbox,
+        )
+
+    # Page OCR over a figure that the region policy flagged as text-bearing
+    # (OCR_REGION / MERGE_OCR) belongs to that figure. Without this, the
+    # filter below drops it and the figure renders empty.
+    for region in regions:
+        quality = getattr(region, "quality", None)
+        if (
+            region.kind != RegionKind.FIGURE
+            or region.ocr_lines
+            or region.bbox not in figure_boxes
+            or quality is None
+            or quality.decision not in {RegionDecision.OCR_REGION, RegionDecision.MERGE_OCR}
+        ):
+            continue
+        owned = [line for line in remaining if _line_in_box(line, region.bbox)]
+        if not owned:
+            continue
+        region.ocr_lines = owned
+        region.ocr_tokens = [token for token in unmatched_tokens if _line_in_box(token, region.bbox)]
+        owned_ids = {id(line) for line in owned}
+        remaining = [line for line in remaining if id(line) not in owned_ids]
 
     visual_tables = [table for table in tables
                      if table.method == TableMethod.VISUAL_MODEL and table.page_fragments]

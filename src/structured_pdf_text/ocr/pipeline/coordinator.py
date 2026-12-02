@@ -10,7 +10,7 @@ from structured_pdf_text.geometry import BBox
 from .authorization import AuthorizationRegistry, ResultReceiptLedger
 from .contracts import (
     Authorization, EngineSelection, OCRWorkRequest, PageGeometry, ResourceAllocation,
-    TargetRef, WorkGoal, WorkScope, WorkStatus, contains,
+    TargetRef, WorkGoal, WorkScope, WorkStatus, contains, raster_preparation_context,
 )
 from .integrator import CellTarget, FigureRefinementTarget, FigureTarget, ProposalIntegrator, RegionTarget, TokenTarget
 from .table_integration import VisualTableTarget
@@ -128,7 +128,9 @@ class PageCoordinator:
                    quality_policy=None, mandatory: bool = True, reason: str = "core_authorized_work",
                    recognition_method: str = "page", render_scale: float | None = None,
                    preprocessing_rotation: float = 0.0, integration_targets=(),
-                   defer_integration: bool = False):
+                   defer_integration: bool = False, raster_preparation: str | None = None,
+                   raster_enlargement: float | None = None):
+        raster_context = raster_preparation_context(raster_preparation, raster_enlargement)
         with self._lock:
             if self._closed:
                 raise RuntimeError("OCR page coordinator is closed")
@@ -192,7 +194,7 @@ class PageCoordinator:
                               if render_scale is None else render_scale),
                 preprocessing_rotation=preprocessing_rotation,
                 target_ref=target_ref,
-                native_context=target_context,
+                native_context={**target_context, **raster_context},
             )
             result = self.pipeline.execute(planned.request, self.services)
             self.services.validate_result(planned.request, result)
@@ -618,6 +620,18 @@ class OCRPageFacade:
 
         return getattr(self.coordinator.pipeline, "figure_segmentation_policy", LEGACY_FIGURE_SEGMENTATION_POLICY)
 
+    @property
+    def text_column_policy(self):
+        from .text_columns import LEGACY_TEXT_COLUMN_POLICY
+
+        return getattr(self.coordinator.pipeline, "text_column_policy", LEGACY_TEXT_COLUMN_POLICY)
+
+    @property
+    def page_raster_alignment_policy(self):
+        from .raster_alignment import LEGACY_PAGE_RASTER_ALIGNMENT_POLICY
+
+        return getattr(self.coordinator.pipeline, "page_raster_alignment_policy", LEGACY_PAGE_RASTER_ALIGNMENT_POLICY)
+
     def refine_footnote(self, target, *, base_scale, quality_policy):
         from .token_refinement import refine_footnote
 
@@ -649,7 +663,8 @@ class OCRPageFacade:
                        quality_variants=None, page_rotation=None, render_scale=None,
                        preprocessing_rotation=0.0, target_bbox=None,
                        selection_stage="page", decision_reason="core_page_or_region_decision",
-                       integration_targets=(), defer_integration=False, mandatory=True):
+                       integration_targets=(), defer_integration=False, mandatory=True,
+                       raster_preparation=None, raster_enlargement=None):
         if page_index != self.coordinator.page_index:
             raise ValueError("OCR request page does not match the active page coordinator")
         selected_bbox = (
@@ -657,10 +672,14 @@ class OCRPageFacade:
             else None if integration_targets
             else page_bbox
         )
+        goal = (WorkGoal.REGION if integration_targets else
+                WorkGoal.PAGE if selected_bbox == self.coordinator.page_bbox else WorkGoal.REGION)
+        if raster_preparation is None and goal is WorkGoal.PAGE:
+            # The whole-page request is, by definition, the page raster.
+            raster_preparation = "page_crop"
         tokens = self.coordinator.recognize(
             selected_bbox,
-            goal=(WorkGoal.REGION if integration_targets else
-                  WorkGoal.PAGE if selected_bbox == self.coordinator.page_bbox else WorkGoal.REGION),
+            goal=goal,
             quality_policy=quality_policy,
             reason=decision_reason,
             recognition_method=selection_stage,
@@ -669,6 +688,8 @@ class OCRPageFacade:
             integration_targets=integration_targets,
             defer_integration=defer_integration,
             mandatory=mandatory,
+            raster_preparation=raster_preparation,
+            raster_enlargement=raster_enlargement,
         )
         return tokens
 

@@ -5,6 +5,9 @@ from dataclasses import dataclass, field, replace
 import math
 import re
 
+from structured_pdf_text.geometry import BBox, Point
+from structured_pdf_text.ocr.quality import _union_area
+
 from .contracts import IntegrationProposal, ProposalKind, WorkGoal
 
 
@@ -51,13 +54,67 @@ class RasterBoundaryPolicy:
     """Local choice of authorized raster boundary representation."""
 
     mode: str = "mask"
+    confine_masked_border: bool = False
 
     def __post_init__(self):
         if self.mode not in ("mask", "trim"):
             raise ValueError("Raster boundary policy must be mask or trim")
 
+    def confine(self, token, authorized: BBox, frame):
+        """Clip a mapped token whose overshoot of ``authorized`` lies only on masked pixels.
+
+        In ``mask`` mode every pixel whose footprint is not fully authorized is
+        painted white, so the part of ``frame.bbox`` outside ``authorized`` holds
+        no page content. A detector may still extend a box onto that blank
+        border; clipping it there removes no evidence and cannot widen the
+        authorization, which the core still validates exactly. Tokens reaching
+        beyond the rendered frame are left untouched for validation to reject.
+        """
+        if not self.confine_masked_border or self.mode != "mask":
+            return token
+        box, outer, eps = token.bbox, frame.bbox, _ROUNDING_TOLERANCE
+        if not (outer.x0 - eps <= box.x0 and outer.y0 - eps <= box.y0
+                and box.x1 <= outer.x1 + eps and box.y1 <= outer.y1 + eps):
+            return token
+        clipped = BBox(max(box.x0, authorized.x0), max(box.y0, authorized.y0),
+                       min(box.x1, authorized.x1), min(box.y1, authorized.y1))
+        if clipped == box or clipped.x1 <= clipped.x0 or clipped.y1 <= clipped.y0:
+            return token
+        polygon = tuple(
+            Point(min(max(p.x, clipped.x0), clipped.x1), min(max(p.y, clipped.y0), clipped.y1))
+            for p in token.polygon
+        ) if token.polygon else token.polygon
+        return replace(token, bbox=clipped, polygon=polygon)
+
+
+# Same float-rounding allowance the authorization registry forgives.
+_ROUNDING_TOLERANCE = 1e-6
+
 
 LEGACY_RASTER_BOUNDARY_POLICY = RasterBoundaryPolicy()
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRasterPreparation:
+    """Render each authorized box from the source at the requested scale.
+
+    Pixels are canonical-oriented; a preprocessing rotation is a derived lease.
+    Returns the lease and engine diagnostics (none for this default).
+    """
+
+    preparation_id: str = "source-render-v1"
+
+    def prepare(self, request, services, authorization_id, box, *, base_scale, boundary_policy, stack):
+        lease = stack.enter_context(services.render(
+            request, authorization_id, box, scale=request.render_scale,
+            boundary_policy=boundary_policy,
+        ))
+        if request.preprocessing_rotation % 360:
+            lease = stack.enter_context(services.rotate(lease, request.preprocessing_rotation))
+        return lease, {}
+
+
+SOURCE_RASTER_PREPARATION = SourceRasterPreparation()
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +128,172 @@ class EvidenceAdmissionPolicy:
 
 
 LEGACY_EVIDENCE_ADMISSION_POLICY = EvidenceAdmissionPolicy()
+
+
+@dataclass(frozen=True, slots=True)
+class FigureShapeAdmissionPolicy:
+    """Abstain on figure detections that are drawn shapes rather than text.
+
+    A lone glyph read from a figure is rejected when it is uncertain, far taller
+    than any label, or a closed-contour character (``O``, ``口``...) in a square
+    box below near-certain confidence. Uncertain detections spanning almost the
+    whole authorized figure are rejected too. Multi-character text and real
+    single-letter labels stay eligible. Each engine owns its calibration.
+    """
+
+    policy_id: str
+    reason_prefix: str
+    minimum_confidence: float = .70
+    minimum_scope_coverage: float = .85
+    lone_glyph_minimum_confidence: float = .80
+    shape_glyphs: str = "Ooe0口□○◯〇●◎"
+    shape_glyph_minimum_confidence: float = .995
+    shape_aspect_range: tuple[float, float] = (.85, 1.25)
+    lone_glyph_maximum_height: float = 36.0
+
+    def __post_init__(self):
+        for value in (self.minimum_confidence, self.minimum_scope_coverage,
+                      self.lone_glyph_minimum_confidence, self.shape_glyph_minimum_confidence):
+            if isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError("Figure admission calibration must be finite in [0, 1]")
+
+    def rejection_reason(self, token, request):
+        if request.goal is not WorkGoal.FIGURE or token.confidence_normalized is None:
+            return None
+        glyphs = "".join(token.text.split())
+        if len(glyphs) == 1:
+            confidence = token.confidence_normalized
+            if confidence < self.lone_glyph_minimum_confidence:
+                return f"{self.reason_prefix}_uncertain_lone_figure_glyph"
+            if token.bbox.height > self.lone_glyph_maximum_height:
+                return f"{self.reason_prefix}_oversized_lone_figure_glyph"
+            aspect = token.bbox.width / token.bbox.height if token.bbox.height > 0 else 0.
+            low, high = self.shape_aspect_range
+            if glyphs in self.shape_glyphs and confidence < self.shape_glyph_minimum_confidence and low <= aspect <= high:
+                return f"{self.reason_prefix}_geometric_shape_glyph"
+        if token.confidence_normalized >= self.minimum_confidence:
+            return None
+        authorization = next(a for a in request.authorizations if a.authorization_id == token.authorization_id)
+        # Actual authorized rectangles, not a convex envelope with unobserved gaps.
+        if token.bbox.area / _union_area(list(authorization.regions)) >= self.minimum_scope_coverage:
+            return f"{self.reason_prefix}_uncertain_figure_spanning_detection"
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedGlyphAdmissionPolicy:
+    """Abstain on page-OCR glyphs that stand alone with no text around them.
+
+    A full-page OCR call over a scanned emblem, seal or chart reads its shapes
+    as one or a few glyphs ("O", "Q", "9", "典", "新场督局"). An observation is
+    rejected when it holds at most ``maximum_glyphs`` characters in a box no
+    wider than ``glyph_width_heights`` heights per character (plus one), no other
+    observation of the same call lies within ``neighbour_heights`` of its
+    height (``minimum_neighbour_gap`` points at least), and its appearance is
+    not that of text: a CJK glyph, an underline/caret mark, a glyph taller
+    than ``oversized_body_ratio`` body heights (``oversized_height`` points
+    when the call read no body text) or a confidence below
+    ``minimum_confidence``. Page numbers, check marks and labels next to text
+    are untouched. Per-token decisions are delegated to ``base``.
+
+    With ``binding_mark_run`` set, a column of at least that many identical
+    one- or two-character observations is also rejected when every member is
+    taller than ``binding_mark_body_ratio`` body heights and lies beside the
+    text body, outside its horizontal extent: the rings of a spiral binding or
+    the holes of a punched sheet read as "C"/"O" (V11 p62, 007-P1-01). Such a
+    mark sits next to a line and would otherwise join it. Zero keeps the
+    legacy behaviour.
+    """
+
+    policy_id: str
+    reason_prefix: str
+    base: object = None
+    goals: tuple[WorkGoal, ...] = (WorkGoal.PAGE,)
+    maximum_glyphs: int = 4
+    neighbour_heights: float = 1.0
+    minimum_neighbour_gap: float = 12.0
+    oversized_body_ratio: float = 3.0
+    oversized_height: float = 30.0
+    minimum_confidence: float = .70
+    mark_glyphs: str = "_~^`|"
+    glyph_width_heights: float = 1.6
+    binding_mark_run: int = 0
+    binding_mark_body_ratio: float = 1.5
+
+    def rejection_reason(self, token, request):
+        return self.base.rejection_reason(token, request) if self.base is not None else None
+
+    def _binding_marks(self, tokens, body_height) -> set:
+        """Ids of the members of margin columns of identical tall glyphs."""
+        if self.binding_mark_run <= 0 or not body_height:
+            return set()
+        body = [token.bbox for token in tokens if len("".join(token.text.split())) > self.maximum_glyphs]
+        if not body:
+            return set()
+        left, right = min(box.x0 for box in body), max(box.x1 for box in body)
+        marks = {}
+        for token in tokens:
+            glyphs = "".join(token.text.split())
+            box = token.bbox
+            if (1 <= len(glyphs) <= 2 and glyphs.isalnum()
+                    and box.height >= self.binding_mark_body_ratio * body_height
+                    and box.width <= (self.glyph_width_heights * len(glyphs) + 1.0) * box.height
+                    and (box.x0 >= right or box.x1 <= left)):
+                marks.setdefault(glyphs.casefold(), []).append(token)
+        rejected = set()
+        for members in marks.values():
+            members.sort(key=lambda token: token.bbox.cx)
+            column = [members[0]]
+            for token in members[1:] + [None]:
+                if token is not None and token.bbox.x0 <= max(item.bbox.x1 for item in column):
+                    column.append(token)
+                    continue
+                if len(column) >= self.binding_mark_run:
+                    rejected.update(item.token_id for item in column)
+                if token is not None:
+                    column = [token]
+        return rejected
+
+    def attempt_rejections(self, tokens, request) -> dict[str, str]:
+        if request.goal not in self.goals:
+            return {}
+        bodies = [token.bbox.height for token in tokens if len("".join(token.text.split())) > self.maximum_glyphs]
+        body = sorted(bodies)[len(bodies) // 2] if bodies else None
+        tall = max(self.oversized_height, self.oversized_body_ratio * body) if body else self.oversized_height
+        reasons = {token_id: f"{self.reason_prefix}_binding_mark" for token_id in self._binding_marks(tokens, body)}
+        for token in tokens:
+            if token.token_id in reasons:
+                continue
+            glyphs = "".join(token.text.split())
+            if not glyphs or len(glyphs) > self.maximum_glyphs:
+                continue
+            if token.bbox.width > (self.glyph_width_heights * len(glyphs) + 1.0) * token.bbox.height:
+                # A wide box holds a misread line of text, not a lone shape.
+                continue
+            reach = max(self.minimum_neighbour_gap, self.neighbour_heights * token.bbox.height)
+            if any(other is not token and "".join(other.text.split())
+                   and _box_gap(token.bbox, other.bbox) <= reach for other in tokens):
+                continue
+            confidence = token.confidence_normalized
+            if any(_is_cjk(char) for char in glyphs):
+                reasons[token.token_id] = f"{self.reason_prefix}_isolated_cjk_glyph"
+            elif all(char in self.mark_glyphs for char in glyphs):
+                reasons[token.token_id] = f"{self.reason_prefix}_isolated_mark"
+            elif token.bbox.height > tall:
+                reasons[token.token_id] = f"{self.reason_prefix}_isolated_oversized_glyph"
+            elif confidence is not None and confidence < self.minimum_confidence:
+                reasons[token.token_id] = f"{self.reason_prefix}_isolated_uncertain_glyph"
+        return reasons
+
+
+def _box_gap(first: BBox, second: BBox) -> float:
+    return max(second.x0 - first.x1, first.x0 - second.x1, second.y0 - first.y1, first.y0 - second.y1, 0.0)
+
+
+def _is_cjk(char: str) -> bool:
+    code = ord(char)
+    return (0x2E80 <= code <= 0x9FFF or 0xAC00 <= code <= 0xD7AF
+            or 0xF900 <= code <= 0xFAFF or 0xFF00 <= code <= 0xFFEF or 0x20000 <= code <= 0x2FA1F)
 
 
 @dataclass(frozen=True, slots=True)

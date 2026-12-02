@@ -18,7 +18,7 @@ from structured_pdf_text.errors import (
     raise_if_resource_exhausted,
     is_resource_exhaustion,
 )
-from structured_pdf_text.geometry import BBox
+from structured_pdf_text.geometry import BBox, Point
 from structured_pdf_text.ocr.models import (
     PADDLE_OCR_FEATURE_DEFAULTS,
     get_profile,
@@ -246,9 +246,10 @@ def _resolve_required_local_models(
 
     required_dirs = required_model_directories(
         profile,
-        use_doc_orientation_classify=bool(resolved.get("use_doc_orientation_classify", True)),
-        use_doc_unwarping=bool(resolved.get("use_doc_unwarping", True)),
-        use_textline_orientation=bool(resolved.get("use_textline_orientation", True)),
+        **{
+            name: bool(resolved.get(name, default))
+            for name, default in PADDLE_OCR_FEATURE_DEFAULTS.items()
+        },
     )
     missing: list[str] = []
 
@@ -333,6 +334,8 @@ class PaddleOcrEngine:
         self.last_batch_count = 0
         self.last_attempt_errors: list[str] = []
         self.last_deskew_angle: float = 0.0
+        self.last_textline_flips_seen = 0
+        self.last_textline_flips_restored = 0
         self.last_quality: OcrQualityAssessment | None = None
         self.last_image_profile: Any | None = None
         self.last_baseline_quality: OcrQualityAssessment | None = None
@@ -428,7 +431,7 @@ class PaddleOcrEngine:
         self._dbg_stage = "baseline"
         self._dbg_policy = str(quality_policy or self.quality_policy or "default")
         self._dbg_variant = "none"
-        raw = self._predict_counted(ocr, page_image)
+        raw = self._restore_misturned_lines(ocr, page_image, self._predict_counted(ocr, page_image))
         tokens = _tokens_from_result(
             raw,
             page_index,
@@ -437,6 +440,27 @@ class PaddleOcrEngine:
             provenance="baseline",
             page_rotation=page_rotation,
         )
+        # PP-LCNet's document-orientation classifier turns the whole page. A
+        # quarter turn claims the text runs vertically on the page; when most
+        # boxes it read are wider than tall in page coordinates, the text is
+        # horizontal and the turn is wrong (lateral scan shadow, V4 p152/p160,
+        # 001-P0-03). Read the page as given instead; half turns keep the
+        # classifier's decision, which box shapes cannot check.
+        if tokens and _document_preprocessor_frame(raw)[0] in (90, 270) and _quarter_turn_contradicted(tokens):
+            self._dbg_stage = "baseline_document_upright"
+            raw = self._restore_misturned_lines(
+                ocr, page_image,
+                self._predict_counted(ocr, page_image, use_doc_orientation_classify=False),
+                use_doc_orientation_classify=False,
+            )
+            tokens = _tokens_from_result(
+                raw,
+                page_index,
+                page_image,
+                page_bbox,
+                provenance="baseline",
+                page_rotation=page_rotation,
+            )
         # F25: when the first pass returns nothing, try all four orientations
         # before giving up. A sideways or upside-down scan would otherwise
         # produce an empty result with no rotation fallback.
@@ -481,7 +505,7 @@ class PaddleOcrEngine:
                 continue
             self._dbg_stage = f"orientation_rot{angle}"
             self._dbg_variant = "none"
-            rotated_raw = self._predict_counted(ocr, rotated)
+            rotated_raw = self._restore_misturned_lines(ocr, rotated, self._predict_counted(ocr, rotated))
             rotated_tokens = _tokens_from_result(
                 rotated_raw,
                 page_index,
@@ -580,6 +604,7 @@ class PaddleOcrEngine:
                     if raw_variant is None:
                         continue
                     self.last_variants_succeeded.append(variant.name)
+                    raw_variant = self._restore_misturned_lines(ocr, variant.image, raw_variant)
                     variant_tokens = _tokens_from_result(
                         raw_variant,
                         page_index,
@@ -651,6 +676,8 @@ class PaddleOcrEngine:
         self.last_batch_count = 0
         self.last_attempt_errors = []
         self.last_deskew_angle = 0.0
+        self.last_textline_flips_seen = 0
+        self.last_textline_flips_restored = 0
         self.last_quality = None
         self.last_image_profile = None
         self.last_baseline_quality = None
@@ -676,7 +703,7 @@ class PaddleOcrEngine:
         # Compatibility alias for callers using the historical name.
         self.last_fusion_duplicate_clusters = 0
 
-    def _predict_counted(self, ocr: Any, page_image: object) -> Any:
+    def _predict_counted(self, ocr: Any, page_image: object, **options: Any) -> Any:
         """Run one OCR inference call, incrementing pass/batch counters and writing debug log entries.
 
         Captures process RSS, VMS, system-available memory, GC object count and
@@ -695,7 +722,7 @@ class PaddleOcrEngine:
             f" {_image_meta(page_image)} {mem_before}"
         )
         t0 = time.perf_counter()
-        result = self._predict(ocr, page_image)
+        result = self._predict(ocr, page_image, **options)
         elapsed = time.perf_counter() - t0
         mem_after = _ocr_proc_mem()
         _ocr_debug(
@@ -705,6 +732,56 @@ class PaddleOcrEngine:
             f" {mem_after}{_mem_delta(mem_before, mem_after)}"
         )
         return result
+
+    def _restore_misturned_lines(self, ocr: Any, image: object, raw: Any, **options: Any) -> Any:
+        """Re-read text lines the line-orientation classifier turned by mistake.
+
+        PP-LCNet's text-line classifier flips some upright lines of noisy,
+        blurred or low-resolution scans; the recognizer then returns an empty
+        or garbage reading for the whole line (V4 p93: 16 of 52 lines,
+        003-P0-02). When a minority of the lines of one call is marked 180°,
+        the image is read once more without the classifier (same detection
+        boxes) and each marked line takes the upright reading when the turned
+        one has no letter or digit, or when the recognizer is more confident
+        about the upright one (``_prefer_upright_line``). A truly upside-down
+        line keeps its turned reading; calls whose lines are mostly 180° are
+        left to the page-level rotation handling.
+        """
+        item = _single_result(raw)
+        if item is None:
+            return raw
+        texts, scores = item.get("rec_texts"), item.get("rec_scores")
+        angles = item.get("textline_orientation_angles")
+        if not (isinstance(texts, list) and isinstance(scores, list) and isinstance(angles, list)
+                and len(texts) == len(scores) == len(angles)):
+            return raw
+        turned = [index for index, angle in enumerate(angles) if _as_rotation(angle) == 180]
+        if not turned or len(turned) >= _UPSIDE_DOWN_LINE_SHARE * len(angles):
+            return raw
+        self.last_textline_flips_seen += len(turned)
+        stage = self._dbg_stage
+        self._dbg_stage = f"{stage}_lines_upright"
+        try:
+            upright = _single_result(
+                self._predict_counted(ocr, image, **{**options, "use_textline_orientation": False})
+            )
+        finally:
+            self._dbg_stage = stage
+        if upright is None:
+            return raw
+        upright_texts, upright_scores = upright.get("rec_texts"), upright.get("rec_scores")
+        if not (isinstance(upright_texts, list) and isinstance(upright_scores, list)
+                and len(upright_texts) == len(upright_scores) == len(texts)
+                and _same_boxes(_field(item, "rec_boxes", "rec_polys"), _field(upright, "rec_boxes", "rec_polys"))):
+            return raw
+        restored = 0
+        for index in turned:
+            if _prefer_upright_line(texts[index], scores[index], upright_texts[index], upright_scores[index]):
+                texts[index], scores[index], angles[index] = upright_texts[index], upright_scores[index], 0
+                restored += 1
+        self.last_textline_flips_restored += restored
+        _ocr_debug(f"LINES_UPRIGHT stage={stage} turned={len(turned)} restored={restored} lines={len(texts)}")
+        return raw
 
     def _predict_many_counted(self, ocr: Any, images: list[object]) -> list[Any]:
         """Predict quality variants in bounded batches while preserving order."""
@@ -1037,7 +1114,7 @@ class PaddleOcrEngine:
         return self._ocr
 
     @staticmethod
-    def _predict(ocr: Any, page_image: object) -> Any:
+    def _predict(ocr: Any, page_image: object, **options: Any) -> Any:
         # Paddle's C++ inference runtime crashes (access violation / STATUS_ACCESS_VIOLATION)
         # when fed an image whose width or height is below the model's minimum stride.
         # _records(None) already returns [] so callers handle this gracefully.
@@ -1074,7 +1151,7 @@ class PaddleOcrEngine:
             except ImportError:
                 pass
         if hasattr(ocr, "predict"):
-            return ocr.predict(input=input_image)
+            return ocr.predict(input=input_image, **options)
         return ocr.ocr(input_image, cls=True)
 
 
@@ -1097,8 +1174,16 @@ def _tokens_from_result(
     records = _records(raw)
     tokens: list[OcrToken] = []
     record_rotation = _dominant_record_rotation(records)
-    effective_rotation = rotation or record_rotation
-    for text, confidence, box, _ in records:
+    # PaddleOCR's document preprocessor may turn (and unwarp) the image before
+    # detection; its boxes are in that output frame, not in ``image``.
+    document_angle, document_size = _document_preprocessor_frame(raw)
+    turned_size, document_transform = _document_turn_to_input(document_angle, width, height)
+    effective_rotation = ((rotation or record_rotation) + document_angle) % 360
+    # The quadrilateral is kept only in the plain frame (no document turn, box
+    # transform or page rotation), where it maps like the box.
+    plain_frame = (document_transform is None and box_transform is None and page_rotation % 360 == 0
+                   and effective_rotation == 0 and (document_size is None or document_size == turned_size))
+    for text, confidence, box, line_rotation, quadrilateral in records:
         if not text or box is None:
             continue
         try:
@@ -1107,6 +1192,18 @@ def _tokens_from_result(
                 continue
             if x1 <= x0 or y1 <= y0:
                 continue
+            if document_size is not None and document_size != turned_size:
+                x0, x1 = (value * turned_size[0] / document_size[0] for value in (x0, x1))
+                y0, y1 = (value * turned_size[1] / document_size[1] for value in (y0, y1))
+            if document_transform is not None:
+                x0, y0, x1, y1 = document_transform(x0, y0, x1, y1)
+                # PaddleX turns about (w/2, h/2), half a pixel off the pixel-centre
+                # axis, so the turned frame's far edge is border fill: clip to the
+                # input canvas, beyond which no pixel exists.
+                x0, y0 = max(x0, 0.0), max(y0, 0.0)
+                x1, y1 = min(x1, float(width)), min(y1, float(height))
+                if x1 <= x0 or y1 <= y0:
+                    continue
             if box_transform is not None:
                 x0, y0, x1, y1 = box_transform(
                     x0, y0, x1, y1, coordinate_width, coordinate_height,
@@ -1130,6 +1227,8 @@ def _tokens_from_result(
             if not all(math.isfinite(value) for value in coordinates):
                 continue
             bbox = BBox(*coordinates)
+            polygon = (_page_polygon(quadrilateral, bbox, target, scale_x, scale_y)
+                       if plain_frame and not line_rotation else None)
         except (TypeError, ValueError, IndexError, OverflowError):
             # A malformed detector row should not discard valid rows in the page.
             continue
@@ -1148,9 +1247,84 @@ def _tokens_from_result(
                 source=SourceKind.OCR_PAGE,
                 rotation=effective_rotation,
                 provenance=provenance or ("orientation_recovery" if rotation else "baseline"),
+                polygon=polygon,
             )
         )
     return tokens
+
+
+def _page_polygon(quadrilateral: Any, bbox: BBox, target: BBox, scale_x: float, scale_y: float) -> tuple[Point, ...] | None:
+    """Detector quadrilateral in page coordinates, clipped to its own box.
+
+    PaddleOCR orders the corners from the top left clockwise, so the first edge
+    is the top of the text line and carries its tilt (``reconstruct``'s
+    ``_dominant_slope``). Without a usable quadrilateral the token keeps only
+    its box, as before.
+    """
+    if quadrilateral is None:
+        return None
+    if hasattr(quadrilateral, "tolist"):
+        quadrilateral = quadrilateral.tolist()
+    points = [point for point in quadrilateral if isinstance(point, (list, tuple)) and len(point) >= 2]
+    if len(points) != 4:
+        return None
+    mapped = []
+    for point in points:
+        x, y = target.x0 + float(point[0]) * scale_x, target.y0 + float(point[1]) * scale_y
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        mapped.append(Point(min(max(x, bbox.x0), bbox.x1), min(max(y, bbox.y0), bbox.y1)))
+    return tuple(mapped)
+
+
+# Share of lines marked 180° above which the whole call is an upside-down page
+# (same share as ``_dominant_record_rotation``), not a few mis-turned lines.
+_UPSIDE_DOWN_LINE_SHARE = 0.60
+
+
+def _single_result(raw: Any) -> dict[str, Any] | None:
+    """The one PaddleOCR 3.x result dict of a single-image call, else ``None``."""
+    if isinstance(raw, (list, tuple)) and len(raw) == 1:
+        raw = raw[0]
+    return raw if isinstance(raw, dict) and "rec_texts" in raw else None
+
+
+def _prefer_upright_line(turned_text: Any, turned_score: Any, upright_text: Any, upright_score: Any) -> bool:
+    """Whether a line marked 180° should take its reading without the turn.
+
+    An upright reading without any letter or digit never wins. A turned
+    reading without any (empty, or punctuation read from upside-down glyphs)
+    always loses; otherwise the recognizer's confidence decides.
+    """
+    if not any(ch.isalnum() for ch in str(upright_text or "")):
+        return False
+    if not any(ch.isalnum() for ch in str(turned_text or "")):
+        return True
+    return (_as_float(upright_score) or 0.0) > (_as_float(turned_score) or 0.0)
+
+
+def _same_boxes(first: Any, second: Any) -> bool:
+    """Whether two calls detected the same boxes in the same order."""
+    try:
+        if first is None or second is None or len(first) != len(second):
+            return False
+        return all(_box_coordinates(a) == _box_coordinates(b) for a, b in zip(first, second))
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+# Share of multi-character boxes lying horizontally on the page that refutes a
+# quarter turn of the document-orientation classifier.
+_QUARTER_TURN_HORIZONTAL_SHARE = 0.6
+
+
+def _quarter_turn_contradicted(tokens: list[OcrToken]) -> bool:
+    """Whether boxes read after a quarter turn lie mostly horizontally on the page."""
+    shaped = [token for token in tokens if len("".join(token.text.split())) >= 3]
+    if len(shaped) < 3:
+        return False
+    horizontal = sum(token.bbox.width > token.bbox.height for token in shaped)
+    return horizontal >= _QUARTER_TURN_HORIZONTAL_SHARE * len(shaped)
 
 
 def _rotation_candidates(
@@ -1847,7 +2021,72 @@ def _half_turn_box_to_original(
     return original_width - x1, original_height - y1, original_width - x0, original_height - y0
 
 
-def _records(raw: Any) -> list[tuple[str, float | None, Any, int]]:
+_DOCUMENT_TURNS = (90, 180, 270)
+
+
+def _document_turn_to_input(
+    angle: int, width: int, height: int,
+) -> tuple[tuple[int, int], Callable[[float, float, float, float], tuple[float, float, float, float]] | None]:
+    """Invert PaddleX's document-orientation turn of a ``width`` x ``height`` input.
+
+    PaddleX (``warp_image.rotate_image``) turns the input counter-clockwise by
+    ``angle`` with ``cv2.getRotationMatrix2D`` about ``(w/2, h/2)`` on an
+    ``int``-sized canvas; ``warpAffine`` samples pixel centres on integer
+    coordinates, so boxes are mapped through the same matrix on their first
+    and last pixel. Returns the turned canvas size and the box mapping.
+    """
+    if angle not in _DOCUMENT_TURNS:
+        return (width, height), None
+    radians = math.radians(angle)
+    alpha, beta = math.cos(radians), math.sin(radians)
+    turned = (int(height * abs(beta) + width * abs(alpha)), int(height * abs(alpha) + width * abs(beta)))
+    shift_x = (1 - alpha) * width / 2 - beta * height / 2 + (turned[0] - width) / 2
+    shift_y = beta * width / 2 + (1 - alpha) * height / 2 + (turned[1] - height) / 2
+
+    def to_input(x: float, y: float) -> tuple[float, float]:
+        # The rotation part is orthonormal: its inverse is its transpose.
+        x, y = x - shift_x, y - shift_y
+        return round(alpha * x - beta * y, 6), round(beta * x + alpha * y, 6)
+
+    def transform(x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, float, float]:
+        points = [to_input(x, y) for x in (x0, x1 - 1) for y in (y0, y1 - 1)]
+        xs, ys = [point[0] for point in points], [point[1] for point in points]
+        return min(xs), min(ys), max(xs) + 1, max(ys) + 1
+
+    return turned, transform
+
+
+def _document_preprocessor_frame(raw: Any) -> tuple[int, tuple[int, int] | None]:
+    """Return the document-preprocessor turn and output size of a single result.
+
+    Anything ambiguous (several results, no preprocessor, unknown angle) maps
+    to ``(0, None)`` so boxes are left exactly as before.
+    """
+    items = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+    frames = []
+    for item in items:
+        data = item if isinstance(item, dict) else getattr(item, "json", None)
+        data = data() if callable(data) else data
+        if not isinstance(data, dict):
+            continue
+        if "doc_preprocessor_res" not in data and isinstance(data.get("res"), dict):
+            data = data["res"]
+        document = data.get("doc_preprocessor_res")
+        if not isinstance(document, dict):
+            frames.append((0, None))
+            continue
+        try:
+            angle = int(document.get("angle", 0)) % 360
+        except (TypeError, ValueError):
+            angle = 0
+        shape = getattr(document.get("output_img"), "shape", None)
+        size = (int(shape[1]), int(shape[0])) if shape is not None and len(shape) >= 2 else None
+        frames.append((angle if angle in _DOCUMENT_TURNS else 0, size))
+    return frames[0] if len(frames) == 1 else (0, None)
+
+
+def _records(raw: Any) -> list[tuple[str, float | None, Any, int, Any]]:
+    """(text, score, box, line rotation, detector quadrilateral or None)."""
     if raw is None:
         return []
     if isinstance(raw, (list, tuple)):
@@ -1855,7 +2094,7 @@ def _records(raw: Any) -> list[tuple[str, float | None, Any, int]]:
             nested = _records(raw[0])
             if nested:
                 return nested
-        records: list[tuple[str, float | None, Any, int]] = []
+        records: list[tuple[str, float | None, Any, int, Any]] = []
         for item in raw:
             try:
                 if isinstance(item, dict):
@@ -1868,6 +2107,7 @@ def _records(raw: Any) -> list[tuple[str, float | None, Any, int]]:
                             payload[1] if len(payload) > 1 else None,
                             box,
                             _as_rotation(payload[2]) if len(payload) > 2 else 0,
+                            None,
                         ))
                 else:
                     # PaddleOCR 3.x predict() yields PipelineResult objects inside a
@@ -1893,10 +2133,14 @@ def _records(raw: Any) -> list[tuple[str, float | None, Any, int]]:
         texts = _field(raw, "rec_texts", "texts")
         scores = _field(raw, "rec_scores", "scores")
         boxes = _field(raw, "rec_boxes", "rec_polys", "boxes", "polys")
+        # The detector quadrilaterals keep the tilt that the axis-aligned
+        # ``rec_boxes`` (their bounds) lose.
+        polygons = _field(raw, "rec_polys", "polys")
         angles = _field(raw, "textline_orientation_angles", "orientation_angles", "angles")
         texts = [] if texts is None else texts
         scores = [] if scores is None else scores
         boxes = [] if boxes is None else boxes
+        polygons = [] if polygons is None else polygons
         angles = [] if angles is None else angles
         records = []
         try:
@@ -1906,7 +2150,8 @@ def _records(raw: Any) -> list[tuple[str, float | None, Any, int]]:
                         continue
                     confidence = _as_float(scores[index]) if index < len(scores) else None
                     rotation = _as_rotation(angles[index]) if index < len(angles) else 0
-                    records.append((str(text), confidence, boxes[index], rotation))
+                    polygon = polygons[index] if index < len(polygons) and len(polygons) == len(boxes) else None
+                    records.append((str(text), confidence, boxes[index], rotation, polygon))
                 except (TypeError, ValueError, IndexError, OverflowError):
                     continue
         except TypeError:
@@ -1919,8 +2164,8 @@ def _records(raw: Any) -> list[tuple[str, float | None, Any, int]]:
             return []
     return []
 
-def _dominant_record_rotation(records: list[tuple[str, float | None, Any, int]]) -> int:
-    usable = [rotation for text, confidence, _, rotation in records if text and (confidence is None or confidence >= 0.50)]
+def _dominant_record_rotation(records: list[tuple[str, float | None, Any, int, Any]]) -> int:
+    usable = [rotation for text, confidence, _, rotation, _polygon in records if text and (confidence is None or confidence >= 0.50)]
     if not usable:
         return 0
     upside_down = sum(rotation == 180 for rotation in usable)
@@ -1984,6 +2229,52 @@ def _normalize_deskew_angle(angle: float) -> float:
     return angle
 
 
+# A deskew is kept only when it sharpens the horizontal projection profile of
+# the ink by this factor. Real skews of 0.7–5° gain 2.1–3.5×; estimates taken
+# from scan noise or from the outline of non-text ink (V4 p121 speckle, V10
+# straight pages read at −0.99°, V5 figures) gain less than 1.
+_DESKEW_MIN_PROFILE_GAIN = 1.2
+
+
+def _row_profile_sharpness(gray: Any) -> float:
+    """Normalized variance of the ink per pixel row: high when lines are level."""
+    import cv2
+    import numpy as np
+
+    _, binary = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    rows = binary.sum(axis=1).astype(np.float64)
+    mean = float(rows.mean())
+    return float(rows.var()) / (mean * mean) if mean > 0 else 0.0
+
+
+def _estimate_skew_deg(gray: Any) -> float | None:
+    """Skew of the ink mass in image coordinates, in (-45°, 45°].
+
+    Positive means text lines descend to the right (y grows downwards), i.e.
+    the content is turned clockwise on screen. The angle is measured from the
+    vertices of ``cv2.minAreaRect`` rather than from its returned angle, whose
+    sign convention changed in OpenCV 4.5.1 and made the correction double the
+    skew instead of removing it (003-P0-01).
+    """
+    import math
+
+    import cv2
+    import numpy as np
+
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (30, 3))
+    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    coords = np.column_stack(np.where(closed > 0))
+    if len(coords) < 50:
+        return None
+    corners = cv2.boxPoints(cv2.minAreaRect(coords[:, ::-1].astype(np.float32)))
+    (x0, y0), (x1, y1) = corners[0], corners[1]
+    angle = math.degrees(math.atan2(float(y1 - y0), float(x1 - x0)))
+    # Either side of the rectangle measures the skew modulo a quarter turn.
+    angle = (angle + 45.0) % 90.0 - 45.0
+    return 45.0 if angle == -45.0 else angle
+
+
 def _deskew_image(
     image: object,
     min_angle_deg: float = 0.5,
@@ -1993,11 +2284,18 @@ def _deskew_image(
 ) -> tuple[object, float]:
     """Detect and correct small skew in page images (scan or photo).
 
-    Covers all 4 base orientations (0/90/180/270°) because cv2.minAreaRect
-    detects deviation relative to the nearest axis, not only to horizontal.
+    Covers all 4 base orientations (0/90/180/270°) because the skew is
+    measured relative to the nearest axis, not only to horizontal.
 
-    Returns (corrected_image, applied_angle).
-    applied_angle == 0.0 means no correction was applied.
+    The correction verifies itself with independent evidence: text lines that
+    become level sharpen the horizontal projection profile of the ink, so a
+    rotation that does not sharpen it (``_DESKEW_MIN_PROFILE_GAIN``) is
+    discarded. A wrong estimate, or a future change in OpenCV's angle
+    convention, therefore leaves the page as it was instead of skewing it.
+
+    Returns (corrected_image, applied_angle), the angle in the convention of
+    ``_estimate_skew_deg``. applied_angle == 0.0 means no correction was
+    applied.
     """
     try:
         import cv2
@@ -2007,28 +2305,14 @@ def _deskew_image(
         pil = image if hasattr(image, "mode") else Image.fromarray(image)
         gray = np.asarray(ImageOps.grayscale(pil))
 
-        _, binary = cv2.threshold(
-            gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-        )
-
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (30, 3))
-        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-
-        coords = np.column_stack(np.where(closed > 0))
-        if len(coords) < 50:
-            return image, 0.0
-
-        coords_xy = coords[:, ::-1].astype(np.float32)
-
-        angle = _normalize_deskew_angle(cv2.minAreaRect(coords_xy)[-1])
-
-        if abs(angle) < min_angle_deg:
-            return image, 0.0
-        if abs(angle) > max_angle_deg:
+        angle = _estimate_skew_deg(gray)
+        if angle is None or abs(angle) < min_angle_deg or abs(angle) > max_angle_deg:
             return image, 0.0
 
         h, w = gray.shape
-        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -angle, 1.0)
+        # cv2 turns counter-clockwise for positive angles: this undoes a
+        # clockwise (positive) skew.
+        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
         rgb_array = np.asarray(pil.convert("RGB"))
         corrected = cv2.warpAffine(
             rgb_array,
@@ -2037,6 +2321,14 @@ def _deskew_image(
             flags=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REPLICATE,
         )
+        before = _row_profile_sharpness(gray)
+        after = _row_profile_sharpness(cv2.cvtColor(corrected, cv2.COLOR_RGB2GRAY))
+        if after < _DESKEW_MIN_PROFILE_GAIN * before:
+            _ocr_debug(
+                f"DESKEW_REJECTED page={page_index} angle={angle:.2f}"
+                f" profile_gain={after / before if before else 0.0:.3f}"
+            )
+            return image, 0.0
         return Image.fromarray(corrected), round(angle, 2)
 
     except FatalExtractionError:
