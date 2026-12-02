@@ -345,7 +345,22 @@ def test_visual_pipe_guard_rejects_rotated_garbled_content() -> None:
     ]
     grid = _make_grid(4, 4)
     # 13 populated cells; 2 have embedded '|' → 2/13 ≈ 15.4% >= 8%
-    assert not _has_visual_table_text_support(cells, grid)
+    assert not _has_visual_table_text_support(cells, grid, reject_embedded_pipes=True)
+
+
+def test_literal_pipes_are_content_unless_the_engine_reads_rules_as_pipes() -> None:
+    """A cell that prints ``A|B`` is a real table for engines that do not garble rules."""
+    from structured_pdf_text.ocr.pipelines.tesseract.structure import TesseractTableStructureEngine
+    cells = [
+        _make_visual_cell(0, 0, "ID"), _make_visual_cell(0, 1, "Literal"), _make_visual_cell(0, 2, "Expressão"),
+        _make_visual_cell(1, 0, "X-01"), _make_visual_cell(1, 1, "A|B"), _make_visual_cell(1, 2, "{y} *z*"),
+        _make_visual_cell(2, 0, "X-02"), _make_visual_cell(2, 1, "C\\D"), _make_visual_cell(2, 2, "x<3&y>5"),
+        _make_visual_cell(3, 0, "X-03"), _make_visual_cell(3, 1, "code"), _make_visual_cell(3, 2, "a=1"),
+    ]
+    grid = _make_grid(4, 3)
+    assert _has_visual_table_text_support(cells, grid)
+    assert TesseractTableStructureEngine.rejects_embedded_pipes
+    assert not _has_visual_table_text_support(cells, grid, reject_embedded_pipes=True)
 
 
 def test_visual_pipe_guard_accepts_border_pipe_tables() -> None:

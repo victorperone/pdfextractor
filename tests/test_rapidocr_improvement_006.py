@@ -216,10 +216,13 @@ def test_noisy_header_background_does_not_invent_missing_separators():
     assert table.header_rows == (0, 1)
 
 
-def test_unshaded_table_does_not_acquire_an_invented_header():
+def test_unshaded_table_takes_a_header_only_from_a_label_first_row():
     pytest.importorskip("cv2")
     image, tokens = _financial_grid()
-    assert detect_visual_table(_page(image), image, tokens=tokens).header_rows == ()
+    # No shading: the all-label first row is the only header evidence.
+    assert detect_visual_table(_page(image), image, tokens=tokens).header_rows == (0,)
+    numeric = [replace(token, text="2024") if token.evidence_id.startswith("r0") else token for token in tokens]
+    assert detect_visual_table(_page(image), image, tokens=numeric).header_rows == ()
 
 
 def test_shading_transition_is_not_noise_that_erases_a_real_header_rule():

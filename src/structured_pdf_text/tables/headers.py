@@ -46,7 +46,8 @@ def infer_visual_header_rows(cells: list[TableCell], image, raster_bbox: BBox, *
 
     Raster OCR has no font-weight evidence. Consistent shading across leading
     label cells can establish one or more header rows, including merged ones.
-    Unshaded tables and numeric first rows remain explicitly headerless.
+    Without shading, only a first row made of text labels becomes the header;
+    numeric first rows remain explicitly headerless.
     """
     try:
         import numpy as np

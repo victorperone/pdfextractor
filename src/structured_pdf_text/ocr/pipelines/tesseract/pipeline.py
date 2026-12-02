@@ -4,10 +4,12 @@ import structured_pdf_text.ocr.factory as factory
 from structured_pdf_text.ocr.pipeline.adapters import AuthorizedBackendPipeline
 from structured_pdf_text.ocr.pipeline.contracts import EngineSelection
 from structured_pdf_text.ocr.registry import get_entry
+from .structure import TesseractTableStructureEngine
 from .policy import CELL_POLICY, FIGURE_SEGMENTATION_POLICY, FUSION_POLICY, INTEGRATION_POLICY, RASTER_BOUNDARY_POLICY, RECOVERY_POLICY, TOKEN_REFINEMENT_POLICY
 
 
 class TesseractPipeline(AuthorizedBackendPipeline):
+    table_structure_engine = TesseractTableStructureEngine()
     recovery_policy = RECOVERY_POLICY
     integration_policy = INTEGRATION_POLICY
     cell_policy = CELL_POLICY
