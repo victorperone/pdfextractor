@@ -304,14 +304,6 @@ def native_columns(gap, rows):
     return tuple(chars)
 
 
-def test_recurring_narrow_native_gutters_split_without_losing_a_glyph():
-    characters = native_columns(12.6, 5)
-    lines = reconstruct_native_lines(characters)
-    assert len(lines) == 10
-    assert all(line.text == 'abcdefghijkl' for line in lines)
-    assert sum(len(t.text) for line in lines for t in line.tokens if t.text.strip()) == len(characters)
-
-
 def test_an_isolated_gap_and_ordinary_word_spaces_do_not_create_columns():
     assert len(reconstruct_native_lines(native_columns(12.6, 1))) == 1
     assert len(reconstruct_native_lines(native_columns(7., 5))) == 5
