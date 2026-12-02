@@ -208,6 +208,7 @@ def reclassify_ocr_regions(
 
 def reconstruct_ocr_layout(
     regions: list[LayoutRegion], page_bbox: BBox, *, page_index: int = 0, text_columns=None,
+    line_order_policy=None,
 ) -> list[LayoutRegion]:
     """Split OCR-only text areas into semantic regions before page assembly.
 
@@ -237,7 +238,8 @@ def reconstruct_ocr_layout(
             flow_starts = {id(flow[0]) for flow in arranged}
             column_headings = {id(line) for flow in arranged for line in text_columns.column_heading(flow, page_bbox)}
         else:
-            lines = _order_ocr_lines_by_columns(region.ocr_lines, page_bbox)
+            lines = (line_order_policy(region.ocr_lines, page_bbox) if callable(line_order_policy)
+                     else _order_ocr_lines_by_columns(region.ocr_lines, page_bbox))
             flow_starts = set()
             column_headings = set()
         heights = [line.bbox.height for line in lines if line.bbox.height > 0]
