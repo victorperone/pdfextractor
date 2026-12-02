@@ -14,6 +14,7 @@ single ``StructuredDocument``. Responsibilities:
 from __future__ import annotations
 
 import dataclasses
+from statistics import median
 import time
 
 from structured_pdf_text.document import (
@@ -142,6 +143,11 @@ def assemble_document(
             blocks,
             canonical_line_order=result.canonical_line_order,
         )
+        # VQ-20: propagate link URIs from LINK annotations to overlapping blocks.
+        # Uses native_evidence annotations already extracted by pdfium_source.
+        blocks = _propagate_link_uris(blocks, page)
+        blocks = _mark_quoted_blocks(blocks, page)
+        blocks = _mark_styled_runs(blocks, page)
         old_block_ids = {id(block): block.block_id for block in blocks}
         blocks = _reindex_blocks(blocks)
         owner_id_remap = {
@@ -168,6 +174,15 @@ def assemble_document(
 
         page.diagnostics.facts.update(
             {
+                # ``reading_line_preservation_ok`` is measured on the reading
+                # order, before conservation; this is the final state after
+                # fallback/deduplication, with the fallback count beside it.
+                "reading_line_preservation_stage": "reading_order_before_conservation",
+                "content_preservation_final_ok": (
+                    conservation.unaccounted_lines == 0
+                    and conservation.duplicate_assignment_count == 0
+                ),
+                "content_preservation_fallback_lines": conservation.fallback_lines,
                 "content_block_count": len(blocks),
                 "content_text_block_count": sum(
                     1 for b in blocks if b.kind not in (ContentKind.TABLE, ContentKind.FIGURE)
@@ -468,3 +483,228 @@ def _apply_repeated_suppression(
 
         block.suppressed = True
         block.suppression_reason = reason
+
+
+def _propagate_link_uris(
+    blocks: list,
+    page: StructuredPage,
+) -> list:
+    """VQ-20: attach LINK annotation URIs to the blocks that show their anchors.
+
+    A block lying (almost) entirely inside the annotation becomes a link as a
+    whole. Otherwise each annotation is matched against the lines of the
+    block: the
+    glyphs whose centers lie inside the rectangle form the anchor text, so a
+    link covering one line (or part of one) of a paragraph keeps its own label.
+    Only PARAGRAPH/TITLE/FIGURE/LIST-like blocks are considered; TABLE blocks
+    are left untouched.
+    """
+    links = [(link.bbox, link.uri) for link in page.links]
+    if not links and page.native_evidence is not None:
+        links = [
+            (annot.bbox, annot.link_uri)
+            for annot in page.native_evidence.objects.annotations
+            if annot.subtype == "link" and annot.link_uri and annot.bbox is not None
+        ]
+    if not links:
+        return blocks
+
+    lines_by_id = {
+        line.line_id: line
+        for region in page.regions
+        for line in (*region.native_lines, *region.ocr_lines)
+        if line.line_id
+    }
+    result: list = []
+    for block in blocks:
+        if block.suppressed or block.kind == ContentKind.TABLE:
+            result.append(block)
+            continue
+        uri = next((
+            target for box, target in links
+            if block.bbox.overlap_ratio(box.expand(1.0)) >= 0.8
+        ), None)
+        if uri is not None:
+            result.append(dataclasses.replace(block, link_uri=uri))
+            continue
+        anchors: list[tuple[str, str]] = []
+        block_text = " ".join(block.text.split())
+        for box, target in links:
+            for line_id in block.line_ids:
+                line = lines_by_id.get(line_id)
+                if line is None or line.bbox.overlap_ratio(box) <= 0.0:
+                    continue
+                anchor = _link_anchor_text(line, box)
+                if anchor and anchor in block_text and (anchor, target) not in anchors:
+                    anchors.append((anchor, target))
+        result.append(dataclasses.replace(block, link_anchors=anchors) if anchors else block)
+    return result
+
+
+def _mark_quoted_blocks(blocks: list, page: StructuredPage) -> list:
+    """Mark prose set off by a quote bar or by a frame drawn around it alone.
+
+    A quote bar is a thin vertical rule just left of the paragraph spanning
+    most of its height. A frame must enclose the paragraph closely and hold no
+    other content block. Lists, tables, headings and verbatim blocks are
+    never marked.
+    """
+    if not page.rule_boxes:
+        return blocks
+    rules = page.rule_boxes
+
+    def isolated(rule: BBox) -> bool:
+        # Table grids repeat rules: parallel bars over the same rows, or
+        # frames touching their neighbour cells. A quote mark stands alone.
+        if rule.width <= 8.0:
+            return not any(
+                other is not rule and other.width <= 8.0
+                and min(other.y1, rule.y1) - max(other.y0, rule.y0) >= 0.8 * min(other.height, rule.height)
+                for other in rules
+            )
+        return not any(other is not rule and other.intersection(rule.expand(2.0)) is not None for other in rules)
+
+    visible = [block for block in blocks if not block.suppressed]
+    result: list = []
+    for block in blocks:
+        box = block.bbox
+        # Native prose over a background image is emitted as a FIGURE block.
+        prose = block.kind == ContentKind.TEXT or (
+            block.kind == ContentKind.FIGURE and block.line_ids
+            and all(line_id.startswith("native:") for line_id in block.line_ids)
+        )
+        if (block.suppressed or not prose or block.preformatted
+                or box.height <= 0 or not block.text.strip()):
+            result.append(block)
+            continue
+        quoted = False
+        for rule in rules:
+            if not isolated(rule):
+                continue
+            vertical = min(rule.y1, box.y1) - max(rule.y0, box.y0)
+            if (rule.width <= 8.0 and rule.x1 <= box.x0 + 1.0 and box.x0 - rule.x1 <= 24.0
+                    and vertical >= 0.8 * box.height and rule.height <= box.height * 3.0 + 24.0):
+                quoted = True
+                break
+            frame = rule.expand(1.0)
+            if (rule.width > 8.0
+                    and frame.x0 <= box.x0 and frame.y0 <= box.y0 and box.x1 <= frame.x1 and box.y1 <= frame.y1
+                    and box.x0 - rule.x0 <= 24.0 and box.y0 - rule.y0 <= 20.0 and rule.y1 - box.y1 <= 20.0
+                    and not any(
+                        other is not block and rule.x0 <= other.bbox.cx <= rule.x1
+                        and rule.y0 <= other.bbox.cy <= rule.y1
+                        for other in visible
+                    )):
+                quoted = True
+                break
+        result.append(dataclasses.replace(block, blockquote=True) if quoted else block)
+    return result
+
+
+def _token_style(token, strokes: list[BBox], top: float, baseline: float, links: list[BBox]) -> str:
+    """Emphasis of one glyph run; strokes are judged against its line.
+
+    *top*/*baseline* are the line's typical glyph top and bottom, so letters
+    with descenders or accents do not move the reference. Underline belongs
+    to a stroke at the baseline, strike-through to one through the middle.
+    A link's underline is the hyperlink's own decoration, not emphasis.
+    """
+    name = (token.font_name or "").casefold()
+    style = ""
+    if (token.font_weight is not None and token.font_weight >= 600) or any(
+        key in name for key in ("bold", "heavy", "black", "semibold", "demi")
+    ):
+        style += "b"
+    if any(key in name for key in ("italic", "oblique", "slanted")):
+        style += "i"
+    box = token.bbox
+    height = max(baseline - top, 1.0)
+    in_link = any(link.x0 <= box.cx <= link.x1 and link.y0 <= box.cy <= link.y1 for link in links)
+    for stroke in strokes:
+        covered = min(stroke.x1, box.x1) - max(stroke.x0, box.x0)
+        if covered < 0.5 * box.width:
+            continue
+        position = (stroke.cy - top) / height
+        if 0.9 <= position <= 1.45 and not in_link and "u" not in style:
+            style += "u"
+        elif 0.3 <= position <= 0.8 and "s" not in style:
+            style += "s"
+    return style
+
+
+def _mark_styled_runs(blocks: list, page: StructuredPage) -> list:
+    """Attach mixed emphasis runs from native font and stroke evidence.
+
+    Bold/italic come from the font of each glyph run; underline and
+    strike-through from a thin stroke under or through it. Runs are used only
+    when the block mixes styles and their text reproduces the block text, so
+    a style can never change or reorder the published words.
+    """
+    lines_by_id = {
+        line.line_id: line
+        for region in page.regions
+        for line in region.native_lines
+        if line.line_id
+    }
+    link_boxes = [link.bbox for link in page.links]
+    result: list = []
+    for block in blocks:
+        if (block.suppressed or block.preformatted or block.kind not in {
+                ContentKind.TEXT, ContentKind.CAPTION, ContentKind.FOOTNOTE} or not block.line_ids):
+            result.append(block)
+            continue
+        runs: list[tuple[str, str]] = []
+        lines = [lines_by_id.get(line_id) for line_id in block.line_ids]
+        if any(line is None for line in lines):
+            result.append(block)
+            continue
+        for index, line in enumerate(lines):
+            if index:
+                runs.append(("\n", ""))
+            glyphs = [token for token in line.tokens if token.text.strip()]
+            top = median([token.bbox.y0 for token in glyphs]) if glyphs else line.bbox.y0
+            baseline = median([token.bbox.y1 for token in glyphs]) if glyphs else line.bbox.y1
+            for token in line.tokens:
+                style = (_token_style(token, page.stroke_boxes, top, baseline, link_boxes)
+                         if token.text.strip() else None)
+                if style is None:
+                    style = runs[-1][1] if runs and runs[-1][0] != "\n" else ""
+                if runs and runs[-1][1] == style and runs[-1][0] != "\n":
+                    runs[-1] = (runs[-1][0] + token.text, style)
+                else:
+                    runs.append((token.text, style))
+        styles = {style for text, style in runs if text.strip()}
+        if len(styles) < 2 or "".join("".join(text for text, _ in runs).split()) != "".join(block.text.split()):
+            result.append(block)
+            continue
+        result.append(dataclasses.replace(block, styled_runs=runs, inline_style=None))
+    return result
+
+
+def _link_anchor_text(line, box: BBox) -> str:
+    inside = [
+        token for token in line.tokens
+        if token.text.strip()
+        and box.x0 - 1.0 <= token.bbox.cx <= box.x1 + 1.0
+        and box.y0 - 1.0 <= token.bbox.cy <= box.y1 + 1.0
+    ]
+    if not inside:
+        return ""
+    visible = [token for token in line.tokens if token.text.strip()]
+    if len(inside) == len(visible):
+        return " ".join(line.text.split())
+    # Keep the line's own spacing: slice its text between the first and last
+    # inside glyph, located by the visible-glyph order.
+    first, last = visible.index(inside[0]), visible.index(inside[-1])
+    if last - first + 1 != len(inside):
+        return ""
+    text = line.text
+    positions = [index for index, char in enumerate(text) if not char.isspace()]
+    glyphs = [char for token in visible for char in token.text if not char.isspace()]
+    if len(positions) != len(glyphs):
+        return ""
+    offsets = [0]
+    for token in visible:
+        offsets.append(offsets[-1] + sum(1 for char in token.text if not char.isspace()))
+    start, stop = offsets[first], offsets[last + 1]
+    return " ".join(text[positions[start]:positions[stop - 1] + 1].split())

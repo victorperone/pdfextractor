@@ -194,6 +194,10 @@ class AnnotationEvidence:
     contents: str | None = None
     appearance_streams: dict[str, str] = field(default_factory=dict)
     object_count: int | None = None
+    # VQ-20: URI/destination extracted from LINK annotations.
+    # For external hyperlinks this is the URL string; for internal links it is None
+    # (internal page-jump destinations are not yet surfaced).
+    link_uri: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +260,9 @@ class OcrToken:
     polygon: "tuple[Point, ...] | None" = None
     level: str = "line"
     ocr_provenance: "OcrProvenance | None" = None
+    # Assigned by the authorized pipeline, preserved when reconstructing lines
+    # and transferring recognized evidence into cells. Raw backends may omit it.
+    evidence_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +286,19 @@ class TextToken:
     Aggregates one or more ``NativeCharacter`` references and carries
     normalised text, font metadata, and diagnostic flags.  Mutability allows
     the pipeline to attach flags and overrides without creating new objects.
+
+    Provenance fields (VQ-04/VQ-28):
+    - ``evidence_id``: deterministic stable identity derived from origin
+      (format: ``native:p{page}:{min_idx}:{max_idx}`` for native tokens,
+      ``ocr:p{page}:{region}:idx:{n}`` for OCR tokens, etc.).
+    - ``derived_from_ids``: evidence IDs of the tokens this token was
+      derived from (refinements, merges, splits).
+    - ``transformation_type``: short label for the operation that produced
+      this token when it differs from its source (e.g. ``table_cell_ocr``).
+    - ``decision_reason``: human-readable justification for acceptance,
+      rejection, or substitution recorded at the transformation site.
+    - ``owner_id``: block or cell ID that has claimed this token; set during
+      assembly to enable stable ownership checking across object lifetimes.
     """
 
     text: str
@@ -296,6 +316,12 @@ class TextToken:
     provenance: str | None = None
     rotation: int = 0
     ocr_provenance: "OcrProvenance | None" = None
+    # VQ-04/VQ-28 — stable evidence identity and transformation lineage
+    evidence_id: str | None = None
+    derived_from_ids: tuple[str, ...] = ()
+    transformation_type: str | None = None
+    decision_reason: str | None = None
+    owner_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +412,9 @@ class TableCell:
     text: str
     tokens: list[TextToken]
     confidence: float
+    # Optional physical quadrilateral for a rectified raster cell. bbox remains
+    # its canonical envelope for existing consumers; ownership uses the polygon.
+    polygon: tuple[Point, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -521,6 +550,32 @@ class PageContentBlock:
     line_ids: list[str] = field(default_factory=list)
     suppressed: bool = False
     suppression_reason: str | None = None
+    # VQ-20: URI from a LINK annotation whose bbox overlaps this block.
+    # Populated by the assembler from the page's LINK annotations.
+    link_uri: str | None = None
+    # Links covering only part of the block: (anchor text, URI) pairs whose
+    # anchor is the text of the glyphs inside the annotation rectangle.
+    link_anchors: list[tuple[str, str]] = field(default_factory=list)
+    # Lines set entirely in a monospaced font, kept verbatim (code, records).
+    preformatted: bool = False
+    # Paragraph set off by a quote bar or a frame drawn around it alone.
+    blockquote: bool = False
+    # Mixed emphasis: (text, style) runs covering the block text, style being
+    # a combination of "b" (bold), "i" (italic), "u" (underline) and "s"
+    # (strike-through), or "" for plain text. Empty when not mixed.
+    styled_runs: list[tuple[str, str]] = field(default_factory=list)
+    # VQ-19: dominant inline style for this block, derived from native font
+    # metadata. Values: None (unknown/mixed), "bold", "italic", "bold_italic".
+    # The renderer uses this to wrap text with ** or * markers.
+    inline_style: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PageLink:
+    """A LINK annotation target: its rectangle in page space and safe URI."""
+
+    bbox: BBox
+    uri: str
 
 
 @dataclass(slots=True)
@@ -535,6 +590,13 @@ class StructuredPage:
     native_evidence: NativePageEvidence | None = None
     page_rotation: int = 0
     content_blocks: list[PageContentBlock] = field(default_factory=list)
+    # Compact LINK targets, kept independently of the retained native dump.
+    links: list[PageLink] = field(default_factory=list)
+    # Boxes of thin vertical rules and frames drawn as vector paths; evidence
+    # for quotes/callouts, kept independently of the retained native dump.
+    rule_boxes: list[BBox] = field(default_factory=list)
+    # Thin horizontal strokes (underline/strike-through evidence).
+    stroke_boxes: list[BBox] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -548,6 +610,99 @@ class StructuredDocument:
 
     def to_dict(self) -> dict[str, Any]:
         return to_plain_data(self)
+
+
+def make_native_token_evidence_id(page_index: int, sources: "list[EvidenceRef]") -> str | None:
+    """Build a deterministic evidence ID for a native-origin TextToken.
+
+    Uses the page index and the sorted character indices embedded in each
+    ``EvidenceRef.element_id`` (format ``char:{idx}``).  Returns ``None`` when
+    the source list is empty or contains only inferred gap refs.
+    """
+    char_indices: list[int] = []
+    for ref in sources:
+        element = ref.element_id
+        if element.startswith("char:"):
+            try:
+                char_indices.append(int(element[5:]))
+            except ValueError:
+                pass
+        elif element.startswith("gap:"):
+            parts = element.split(":")
+            for part in parts[1:]:
+                try:
+                    char_indices.append(int(part))
+                except ValueError:
+                    pass
+    if not char_indices:
+        return None
+    lo, hi = min(char_indices), max(char_indices)
+    return f"native:p{page_index}:char:{lo}-{hi}"
+
+
+def make_ocr_token_evidence_id(
+    page_index: int,
+    region_id: str,
+    candidate_id: str,
+    token_index: int,
+) -> str:
+    """Build a deterministic evidence ID for an OCR-origin TextToken.
+
+    Encodes page, region, OCR candidate/attempt identity, and per-observation
+    index so two detections of the same region always yield distinct IDs.
+    """
+    return f"ocr:p{page_index}:{region_id}:{candidate_id}:idx{token_index}"
+
+
+def detect_inline_style(tokens: "list[TextToken]") -> "str | None":
+    """Detect the dominant inline style of a sequence of tokens.
+
+    VQ-19: returns "bold", "italic", or "bold_italic" when the dominant style
+    (covering > 60% of non-whitespace characters) can be determined from
+    font_weight and font_name. Returns None when evidence is mixed or absent.
+
+    Bold heuristics:
+    - font_weight >= 600 (CSS-style numeric weight)
+    - font_name contains "Bold", "Heavy", "Black", "Semibold", "Demi"
+
+    Italic heuristics:
+    - font_name contains "Italic", "Oblique", "Slanted"
+    """
+    if not tokens:
+        return None
+    bold_chars = 0
+    italic_chars = 0
+    total_chars = 0
+    for token in tokens:
+        text_len = len(token.text.strip())
+        if not text_len:
+            continue
+        total_chars += text_len
+        is_bold = False
+        is_italic = False
+        if token.font_weight is not None and token.font_weight >= 600:
+            is_bold = True
+        if token.font_name:
+            name_lower = token.font_name.lower()
+            if any(kw in name_lower for kw in ("bold", "heavy", "black", "semibold", "demi")):
+                is_bold = True
+            if any(kw in name_lower for kw in ("italic", "oblique", "slanted")):
+                is_italic = True
+        if is_bold:
+            bold_chars += text_len
+        if is_italic:
+            italic_chars += text_len
+    if total_chars == 0:
+        return None
+    bold_ratio = bold_chars / total_chars
+    italic_ratio = italic_chars / total_chars
+    if bold_ratio >= 0.60 and italic_ratio >= 0.60:
+        return "bold_italic"
+    if bold_ratio >= 0.60:
+        return "bold"
+    if italic_ratio >= 0.60:
+        return "italic"
+    return None
 
 
 def to_plain_data(value: Any) -> Any:

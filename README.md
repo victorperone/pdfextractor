@@ -93,6 +93,17 @@ Private PDFs for manual validation should be placed under `corpus/`; see
 
 ## Install locally
 
+CUDA inference is opt-in: `ExtractorConfig(use_gpu=True)` or `extract --gpu`.
+CPU is the default, including in CUDA environments. Missing GPU libraries or
+configuration produce a warning and a CPU retry within the same engine/model.
+Use separate GPU environments for EasyOCR, PaddleOCR and RapidOCR/ONNX;
+the pinned RapidOCR/OpenVINO profile and Tesseract run on CPU. See the
+[WSL2 GPU setup and verification](docs/OCR_Installation_Profiles.md#gpu-no-linuxwsl2).
+The native extraction path does not initialize OCR or GPU runtimes.
+PaddleOCR and both RapidOCR providers default to PP-OCRv6 medium (Det/Rec).
+See the [local WSL2 validation and review report](docs/OCR_GPU_Validation_2026-10-22.md)
+for the prepared environment paths, evidence and remaining acceptance gates.
+
 ### Linux / WSL
 
 ```bash
@@ -246,27 +257,28 @@ See the full guide at [`docs/benchmark_engines.md`](docs/benchmark_engines.md).
 
 ```powershell
 # Smoke test — 5 pages, all engines
-.\scripts\run_benchmark.ps1
+.\scripts\run_benchmark.ps1 -EnvironmentRoot .ocr-envs
 
 # Full document
-.\scripts\run_benchmark.ps1 -RunSuffix "v1" -AllPages
+.\scripts\run_benchmark.ps1 -EnvironmentRoot .ocr-envs -RunSuffix "v1" -AllPages
 
 # Single engine or subset
-.\scripts\run_benchmark.ps1 -Engine tesseract -AllPages -RunSuffix "v2"
-.\scripts\run_benchmark.ps1 -Engine "easyocr,tesseract" -AllPages -RunSuffix "v2"
+.\scripts\run_benchmark.ps1 -EnvironmentRoot .ocr-envs -Engine tesseract -AllPages -RunSuffix "v2"
+.\scripts\run_benchmark.ps1 -EnvironmentRoot .ocr-envs -Engine "easyocr,tesseract" -AllPages -RunSuffix "v2"
 ```
 
 ### Quick start (Linux / WSL)
 
 ```bash
-# Prepare OCR runtimes in .venv and Tesseract in the local prefix
+# With Tesseract 5.x + Portuguese traineddata already in PATH:
+# prepare one environment per deployment profile (preserves .venv)
 scripts/setup_ocr_benchmark.sh
 
 # Smoke test — pages 77–81 of Stress OCR Markdown V4
-scripts/run_benchmark.sh --run-suffix wsl-smoke
+scripts/run_benchmark.sh --python .venv/bin/python --environment-root .ocr-envs --run-suffix wsl-smoke
 
 # Full Stress V4 corpus
-scripts/run_benchmark.sh --run-suffix wsl-v1 --all-pages
+scripts/run_benchmark.sh --python .venv/bin/python --environment-root .ocr-envs --run-suffix wsl-v1 --all-pages
 ```
 
 Scripts involved:
@@ -274,11 +286,227 @@ Scripts involved:
 | Script | Function |
 |---|---|
 | `scripts/evaluate_e2e.py` | Extracts PDF with one engine; saves Markdown + manifest |
-| `scripts/compute_metrics.py` | Computes metrics against ground truth |
+| `scripts/compute_metrics.py` | Computes canonical metrics against ground truth |
+| `scripts/regrade_existing.py` | Evaluates existing Markdown without extraction or OCR |
 | `scripts/compare_engines.py` | Generates comparative table of all engines |
 | `scripts/run_benchmark.ps1` | Orchestrates the three steps sequentially on Windows |
-| `scripts/setup_ocr_benchmark.sh` | Installs the required runtimes and models on WSL |
+| `scripts/setup_ocr_environments.py` | Installs isolated profiles on Linux/WSL and Windows; [guide](docs/OCR_Installation_Profiles.md) |
+| `scripts/setup_ocr_benchmark.sh` | Prepares all isolated profiles and models on Linux/WSL |
 | `scripts/run_benchmark.sh` | Orchestrates the three steps sequentially on Linux/WSL |
+
+### Evaluating existing Markdown
+
+Both metric CLIs are thin wrappers over `structured_pdf_text.evaluation.cli`
+and schema `evaluation-3.0.0`; there is no other metric implementation.
+`compute_metrics.py` writes `metrics_v3_{engine}_{run_id}.json` and
+`errors_v3_{engine}_{run_id}.md` (default run ID: hypothesis file stem).
+`regrade_existing.py` writes the same canonical result to
+`metrics_{engine}_{run_id}.json` and `errors_{engine}_{run_id}.md`. The runners
+pass the canonical result to the comparator, which accepts only
+`evaluation-3.0.0`.
+
+```python
+from structured_pdf_text.evaluation import EvaluationRequest, evaluate
+
+result = evaluate(EvaluationRequest(
+    ref_text=reference_markdown,
+    hyp_text=hypothesis_markdown,
+    selected_page_scope=[1, 2],
+))
+```
+
+Selected pages must have ground truth. All quality groups and integrity checks
+use this scope; extra pages are recorded separately in `inputs`. Without page
+markers, Markdown is treated as page 1. A manifesto used as ground truth must
+contain a string `expected_markdown` for every page; an explicitly empty string
+represents a blank page. Metadata-only manifestos require `--reference`, as with
+`corpus/V3/Document_AI_V3.md`. Explicit Markdown takes precedence over manifesto
+text. Invalid inputs or a canonical evaluation failure make the command fail.
+
+Text metrics use exact Levenshtein S/D/I counts with bounded working memory
+(a minimal band, else Myers/Hyyrö bit-parallel distance and one exact band).
+Raw CER uses the original Markdown bodies; visible text comes from parser
+tokens, preserving literal code. Aligned CER counts terminal text units once.
+`cer_sequential_visible` (MET-TX03) is the same CER as MET-TX02, because parser
+text is already visible; it is computed once and copied. MET-I03 likewise copies
+MET-TX06. The evaluator records metric definitions version `3.1.0` and its
+resource policy.
+
+Add `--supplemental-audit` to either metric CLI to also write
+`audit_{engine}_{run_id}.json` (`critical-context-1.0.0`). This separate audit
+checks signed BRL/USD/EUR amounts with pt-BR separators, exact alphanumeric IDs,
+critical entities at table-cell coordinates, link destinations, checkbox states,
+and per-page alignment coverage, deletion and order. It also reports formatting
+counts for inspection. Canonical definitions `3.1.0` and their 69 scores stay
+unchanged; compare audit results only within the same audit version and scope.
+
+Document metrics are page-anchored (`parser-visible-leaves-v3-page-anchored-micro`):
+every selected page is evaluated once, in parallel, and the document CER/WER and
+aligned CER are Σ page edits / Σ page reference length. Content moved to another
+page counts as a deletion and an insertion. Structure and reading order use the
+union of the page alignments with document-wide order, so page inversions remain
+measurable; tables, critical data, token coverage and integrity compare the whole
+document. The aligner first pairs blocks with identical content (same layer, type
+and page) by occurrence, then scores the remaining blocks of the same layer — text
+leaves with leaves, containers with containers (`content-match-v3-exact-first-layered`).
+Reading order counts matched text leaves only.
+
+The default budgets are 64,000,000 DP cells per page and metric (shared across
+blocks for aligned CER) and 250,000 fuzzy candidate pairs per page alignment;
+document-level recomputation receives one budget per page. Exceeding a budget
+produces `resource_limit` with a null value; the evaluation is partial and
+ineligible for ranking, and a page's failure makes the document metric
+unavailable. `EvaluationRequest.max_text_edit_cells` and `max_alignment_pairs`
+configure these budgets.
+
+Paragraph detection checks both ends of each matched paragraph on an exact,
+page-local token alignment. `paragraph_boundary_f1` separately measures internal
+paragraph cuts; pages with no cuts on either side are N/A. Paragraphs of list
+items and block quotes are the text of those blocks, not paragraph blocks; a list
+item's text excludes its nested lists. Ordered-list ordinals use
+CommonMark's displayed numbering (container start plus item index). Page markers
+must be top-level, column-zero headings: markers inside code, HTML elements,
+quotes or lists remain content. A delimiter immediately after a completed HTML
+element is accepted even without a blank line (as in the V5 reference).
+Physical page order is preserved. Fence validity follows the
+parser's source maps, including backtick/tilde lengths and nested containers.
+Parser identity records the installed `markdown-it-py` version; page and paragraph
+policies are required by the shared comparison contract. Regrade older artifacts
+before comparing them with definitions `3.1.0`.
+
+Evaluation files are immutable within an engine/run ID/output-directory namespace.
+Repeating identical inputs preserves the original files and timestamps. Changed
+hypotheses, references, scope, evaluator policies or run metadata require a new
+`--run-id` or output directory. This publication identity is stricter than
+benchmark comparability. Existing files without a publication journal are
+preserved and rejected rather than adopted automatically.
+
+Compute and regrade can share a directory for identical inputs: the second CLI
+adds its filenames as byte-identical aliases of the published canonical files
+(`metrics_v3_*`/`errors_v3_*` when names collide). The CLI prints the actual
+output paths. Keep the hidden `.evaluation-*.json` journal with the
+artifacts. A `.evaluation-*.lock` indicates an active or interrupted publication;
+an interrupted lock needs review before reuse. New artifacts use atomic creation
+without replacement, requiring filesystem hard-link support; unsupported
+filesystems fail explicitly. No overwrite option is provided.
+
+Canonical results also contain `per_page` diagnostics, identified by
+`evaluator.reporting_policy = canonical-page-diagnostics-v1`. Every selected
+reference page is included, with page-local canonical metrics, evaluation status,
+corpus `family`/`conditions`, and the extraction's recorded page outcomes.
+Missing pages remain missing; an emitted blank page is distinct. Page metrics
+use the same pipeline and independent instances of the recorded resource
+budgets. They add computation and do not replace global metrics for reading
+order or entities moved between pages.
+
+The canonical comparison and regrade error report show run IDs from `inputs`,
+content/evaluation/stability states, recovery counters and reasons, worst pages,
+family/condition macro means with applicable/total page counts, separate
+render/OCR/assembly times, elapsed, parent RSS, sampled process-tree RSS, and
+complete recorded deployment profiles. Defined zero scores enter means; N/A
+and unavailable computations do not. Missing operational information is shown
+as unavailable; evaluating Markdown alone does not establish a valid extraction.
+OCR failure/timeout counts refer to explicit `ocr_outcome` values, with observation
+coverage; they are not a complete history of retries inside a backend.
+
+The evaluation scope and the timed extraction scope are separate:
+`operational.run_selected_pages` preserves the latter. Elapsed per page uses
+that recorded extraction scope, including missing pages, even when evaluation
+selects a subset. Without it, the rate is unavailable. Run recovery totals,
+time and memory are not rescaled for an evaluation subset. Runs of the same
+engine keep separate comparison columns. Metadata is escaped in Markdown tables.
+The comparator validates the complete result before rendering it. Regrade old
+canonical files with a new run ID or output directory. `--skip-validation` can
+display them for diagnosis, with unavailable breakdowns marked explicitly.
+
+Canonical results are checked against the packaged Draft 2020-12 schema
+([documented copy](docs/evaluation-v3.schema.json)) and arithmetic invariants.
+The API exports `validate_result()` and `result_schema()`. Invalid states, values,
+counts, scopes, missing page diagnostics and nonfinite numbers are rejected
+before publication or comparison. The policy is
+`canonical-schema-and-invariants-v1`; runtime validation requires `jsonschema`.
+Definitions 3.1.0 give undefined token coverage denominators an explicit null
+state, keep CER directions constant, and include literal code in integrity
+coverage. Heading/list CER shares the recorded structure edit budget. Tables are
+paired by the Dice coefficient of their cell-word multisets (order-independent,
+case-folded only for pairing); cell exact match and cell CER are case-sensitive,
+table content F1 ignores empty cells, and column order compares content-matched
+non-empty cells over all matched rows. Critical data reads the parser's leaf text
+once, with priority identifiers > currency > valid dates > percent > numbers;
+invalid date spellings remain numbers. Header/footer heuristics require a line
+to repeat on at least two pages.
+
+Equal normalized block sequences with the same types and pages have an exact
+linear alignment shortcut; arbitrary differences still use the guarded greedy
+alignment. Strict pairwise order counts use an exact O(n log n) algorithm.
+Identical table/row sequences avoid redundant similarity matrices, and table and
+row matches are computed once per evaluation.
+
+To save extracted characteristics from one PDF pass, use:
+
+```bash
+.venv/bin/python scripts/evaluate_e2e.py corpus/V5/Document_AI_V5.pdf \
+  --mode balanced --engine rapidocr --provider openvino --language pt-BR \
+  --save-features --retain-native-evidence \
+  --run-id features-v5 --output-dir output/loop/001/V5
+```
+
+RapidOCR uses pinned PP-OCRv6 Portuguese-capable models; `--rapidocr-model-size`
+selects `small` explicitly and defaults to `medium`. Provision them once with
+`python scripts/setup_rapidocr_models.py --size all`. `--save-features` adds
+`features_*.json` (structured document) and
+`diagnostics_*.txt` alongside Markdown and the run manifest. All come from the
+same `extract()` call. `--retain-native-evidence` also retains native PDF
+characters and objects and increases memory use. Existing artifact names are
+rejected before extraction; choose a new run ID for another run. A saved partial
+run still exits with code 2 unless `--allow-partial` is supplied.
+
+Table preservation metrics include missing and extra cells, rows and tables.
+`cell_content_exact_match` divides exact positional pairs by all paired,
+missing and extra cells. `cell_content_exact_match_matched` is the conditional
+diagnostic; its coverage reports the fraction of reference cells paired.
+Cell CER sums edits over every reference cell character, including full
+deletions and all insertions. A missing nonempty table has Cell CER 1; a
+globally empty reference with inserted text has a null value and
+`undefined_denominator`. CER can exceed 1. The edit budget is shared by all
+cell distances, independently of the text metrics, and resource exhaustion
+also makes the evaluation partial and ineligible for ranking.
+
+HTML table blocks retain text, captions, empty cells and anchor coordinates.
+Merged cells store `row_index`, `column_index`, `rowspan` and `colspan`;
+their text is counted once. Column accuracy uses occupied width;
+`cell_span_accuracy` compares effective spans over all paired/missing/extra
+anchors. `rowspan=0` extends to the end of its row group; positive row spans
+are clipped at that group boundary. Nested tables, overlapping spans, invalid
+span values and incomplete HTML table blocks raise an explicit input error.
+Keep each complete HTML table within a single Markdown HTML block (no internal
+blank lines). HTML parsing does not render external CSS or execute scripts.
+Previously generated results must be regraded before comparing versions.
+
+Aggregation includes finite numeric outcomes with status `ok`,
+`false_positive_only` or `false_negative_only`, including valid zero scores.
+N/A and unavailable scalar values are excluded from macro/distribution
+statistics; coverage reports the applicable fraction. Micro is a ratio of
+complete summed counts. It retains insertion-only counts even when a page's
+local denominator is zero. Missing/invalid count keys raise an error;
+incomplete evaluation of any page makes the complete micro value null.
+Different definitions, units, directions or normalization profiles cannot
+be aggregated together.
+
+The public `check_comparability()` and `compare_engines.py` share one
+fail-closed validator. Canonical comparisons require valid effective-reference,
+PDF and corpus-manifest SHA-256 identities; `reference-effective-v1`; a nonempty
+scope of unique positive integer page IDs; mode and benchmark protocol; and
+matching evaluator versions, policies and resource limits. Page order and
+hexadecimal digest letter case do not alter identity. Missing provenance,
+legacy schemas and raw-reference-hash fallbacks are rejected, including when
+both runs omit the same field. Standalone Markdown can still be evaluated;
+comparison requires its input provenance. Extraction failures, missing pages,
+recovery, engine identity and quality scores are outcomes and do not invalidate
+otherwise matching comparison inputs. `strict=False` does not bypass the API
+validator; the CLI's explicit `--skip-validation` produces a labelled
+heterogeneous diagnostic report. Missing or unreadable requested artifacts
+make the CLI fail rather than silently shortening the comparison set.
 
 ## Maximum quality OCR
 
@@ -349,7 +577,8 @@ pdftext paddle-models-status --paddle-model-profile pt
 text and defaults to `pt-BR`; `--paddle-model-profile` selects Paddle model
 weights when `--ocr-engine paddle` is used. The Paddle profile defaults to `pt`
 and selects PP-OCRv6 medium (`pt-v6-medium` is a supported alias for backward
-compatibility). `pt-v5` selects PP-OCRv5 only when explicitly requested.
+compatibility). Runtime no longer accepts PP-OCRv5; historical manifests and
+cached artifacts remain available for audits.
 `--ocr-quality-policy` is independent: it selects the OCR variant strategy.
 `exhaustive` emits an informational resource-use warning and does not
 automatically reduce OCR quality.
@@ -365,13 +594,14 @@ deprecated aliases.
 |---|---|---|
 | EasyOCR (PyTorch CPU) | `easyocr` **(default)** | Weights pre-downloaded via `setup_ocr_benchmark.sh/.ps1` |
 | PaddleOCR PP-OCRv6 | `paddle` | Requires `pdftext setup-paddle-models`; best critical-data metrics |
-| RapidOCR | `rapidocr` | Choose provider with `--ocr-provider`; Portuguese needs a configured Latin recognizer |
+| RapidOCR PP-OCRv6 | `rapidocr` | Medium is default; select `small` with `--rapidocr-model-size`; provider uses `--ocr-provider` |
 | RapidOCR ONNX alias (deprecated) | `rapidocr-onnx` | Kept for command compatibility |
 | RapidOCR OpenVINO alias (deprecated) | `rapidocr-openvino` | Kept for command compatibility |
 | Tesseract 5 | `tesseract` | Requires Tesseract binary in PATH |
 
 The public language tag `pt-BR` is accepted (with `pt` and `por` aliases).
-Only `--ocr-engine paddle` uses `--paddle-model-profile`. The engine is also
+`--paddle-model-profile` applies to Paddle; `--rapidocr-model-size` applies to
+RapidOCR. The engine is also
 selectable through the Python API via `ExtractorConfig(ocr_engine="easyocr")`,
 `ExtractorConfig(ocr_engine="rapidocr", ocr_provider="openvino")`,
 `ExtractorConfig(ocr_engine="tesseract")`, or
@@ -399,12 +629,10 @@ consensus decisions in `page.diagnostics.facts`.
 
 Performance diagnostics are available in `page.diagnostics.facts` under
 `timings_ms` and `ocr_passes`, and in `document.diagnostics.facts` under
-`total_ms` and `assemble_ms`. Tesseract calls use a subprocess timeout, and
-Paddle calls routed through its worker use configurable initialization and
-request deadlines (`PADDLE_WORKER_INIT_TIMEOUT` and
-`PADDLE_WORKER_REQUEST_TIMEOUT`, in seconds). A deadline kills the worker and
-returns a runtime failure. RapidOCR and EasyOCR currently run in-process, so
-their native inference calls cannot be forcibly cancelled.
+`total_ms` and `assemble_ms`. OCR initialization, inference, and refinement do
+not have product deadlines. Cancellation is explicit: Paddle and Tesseract
+subprocesses are interrupted; EasyOCR and RapidOCR check cancellation between
+in-process calls, which cannot be forcibly stopped while a native call blocks.
 EasyOCR also sets PyTorch thread pools process-wide when an explicit thread
 count is configured; its effective intra-op/inter-op values are recorded in the
 engine identity. Callers sharing Torch with other components should use a
@@ -473,7 +701,7 @@ Paddle OCR profiles, select the backend family and model profile separately:
 pdftext compare documento.pdf --adapters structured-balanced pdfium-raw pymupdf \
   --ocr-engine paddle --language pt-BR --ocr-model-profile pt
 pdftext compare documento.pdf --adapters structured-balanced pdfium-raw pymupdf \
-  --ocr-engine paddle --language pt-BR --ocr-model-profile pt-v5
+  --ocr-engine paddle --language pt-BR --ocr-model-profile pt-v6-small
 ```
 
 The language selects the recognition language, `--ocr-engine` selects the
@@ -667,5 +895,54 @@ resolution or switch to a lower-quality OCR profile when memory is scarce.
 This project is licensed under the Apache License 2.0.
 See the [LICENSE](LICENSE) file for details.
 
-This project uses third-party components, including PaddleOCR, which remain
-subject to their respective licenses.
+Third-party components used by this project:
+
+| Component       | License          | Notes                          |
+|-----------------|------------------|--------------------------------|
+| pypdfium2       | Apache 2.0       | bundles PDFium (BSD 3-Clause)  |
+| PaddleOCR       | Apache 2.0       | optional backend               |
+| EasyOCR         | Apache 2.0       | optional backend               |
+| RapidOCR        | Apache 2.0       | optional backend               |
+| ONNX Runtime    | MIT              | RapidOCR inference provider    |
+| Tesseract 5     | Apache 2.0       | external tool, not bundled     |
+
+See the [NOTICE](NOTICE) file for required attributions.
+OCR model weights are obtained separately by the user and are not
+distributed with this package.
+
+
+## Desacoplamento das engines OCR
+
+A migração conecta os quatro pipelines ao contrato de trabalho autorizado,
+mantém integração e conservação no núcleo e fixa identidades de modelos e
+providers. Consulte [o estado de implementação e os gates pendentes](docs/OCR_Decoupling_Implementation_Status.md).
+
+RapidOCR usa uma policy local que remove bordas sintéticas do raster e mantém
+o frame dentro da autorização original. Essa correção passou nos testes de
+geometria e nos controles operacionais. Uma policy local de admissão preserva
+observações rejeitadas nos diagnósticos e impede sua integração: no perfil
+medium, os controles de figuras sem texto V5-21/V5-31 passaram nos dois providers.
+O small ainda produz falso positivo em V5-21; a homologação completa segue aberta.
+
+A seleção regional, células, notas, linhas fracas, dados críticos e refinamentos
+dedicados de figuras/tabelas visuais aplicam candidatas por propostas tipadas,
+com conservação central. Dados críticos preservam a posição e a linhagem dos
+tokens; figuras e tabelas têm aplicação atômica nos alvos reais. Ranking, fusão,
+recuperação e segmentação de figuras têm policies locais por engine.
+O helper público de células aceita `ocr_facade=` para usar o mesmo serviço
+autorizado. O worker Paddle usa protocolo 5 com geometria, proveniência e
+diagnósticos preservados. Equivalência de corpus e homologação de plataforma
+ainda estão pendentes; os relatórios registram os controles reprovados.
+
+A descoberta de tabela em recortes preserva o frame do raster, a rotação e a
+linhagem até as células refinadas. Há testes sintéticos pela API real para
+tabelas híbridas, células vazias e conservação de conteúdo crítico. O runner
+[`scripts/run_ocr_endurance.py`](scripts/run_ocr_endurance.py) mede repetições com
+o mesmo runtime, memória/descritores e limpeza de workers; exemplos e limites
+estão no [checklist de aceitação](docs/acceptance-checklist.md).
+
+- [Histórico de PR-01 a PR-03](docs/OCR_Decoupling_PR01_PR03.md)
+- [Baseline de 20/10/2026](docs/OCR_Decoupling_Baseline_2026-10-20.md)
+- [Plano completo](docs/Plan_Decoupling_OCR_Engines.md)
+- [Guia para adicionar uma engine](docs/OCR_Pipeline_Extension.md)
+- [Decisão de arquitetura](docs/adr/0001-authorized-ocr-pipelines.md)

@@ -51,6 +51,7 @@ from structured_pdf_text.document import (
     TableFragment,
     TableMethod,
     TextLine,
+    WritingDirection,
 )
 from structured_pdf_text.geometry import BBox
 from structured_pdf_text.tables.headers import infer_header_rows
@@ -61,7 +62,7 @@ from structured_pdf_text.tables.text_join import (
 )
 from structured_pdf_text.tables.cells import tokens_in_cell
 from structured_pdf_text.tables.relaxed import detect_relaxed_table
-from structured_pdf_text.tables.text_tracks import detect_borderless_table
+from structured_pdf_text.tables.text_tracks import complete_borderless_cells, detect_borderless_table
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +97,7 @@ def detect_tables_native(
             )
     else:
         for region in candidates:
-            grid = _detect_strict_grid(page, region.bbox)
+            grid = _detect_strict_grid(page, region.bbox, allow_single_cell=_scalar_identifier_region(region))
             if grid is None:
                 relaxed = detect_relaxed_table(page, region)
                 if relaxed is not None:
@@ -131,6 +132,7 @@ def detect_tables_native(
         )
         if borderless is not None:
             tables.append(borderless)
+    complete_borderless_cells(tables, regions or [])
     if allow_textpage_recovery:
         for table in tables:
             for cell in table.cells:
@@ -147,7 +149,24 @@ def _region_overlaps_table(region: LayoutRegion, table: StructuredTable) -> bool
     )
 
 
-def _detect_strict_grid(page: NativePageEvidence, limit: BBox) -> _Grid | None:
+def _scalar_identifier_region(region: LayoutRegion) -> bool:
+    """A boxed scalar value (identifier or status word) is not a callout/code.
+
+    This does not classify a frame on its own: the strict detector still
+    requires all four connected rules around the native value.
+    """
+    lines = [line for line in region.native_lines if line.text.strip()]
+    if len(lines) != 1:
+        return False
+    text = lines[0].text.strip()
+    if len(text) > 80 or not all(c.isalnum() or c in "-_./" for c in text):
+        return False
+    # An identifier (letters and digits) or a single status word such as
+    # "Autorizado"; sentences, code and notes carry spaces or punctuation.
+    return any(c.isalpha() for c in text) and (any(c.isdigit() for c in text) or len(text) >= 3)
+
+
+def _detect_strict_grid(page: NativePageEvidence, limit: BBox, *, allow_single_cell: bool = False) -> _Grid | None:
     """Attempt to reconstruct a ruled table grid from path objects inside *limit*.
 
     Paths are separated into horizontal candidates (height <= *thickness*,
@@ -200,14 +219,22 @@ def _detect_strict_grid(page: NativePageEvidence, limit: BBox) -> _Grid | None:
         h_y0 = min(path.cy for path in horizontal)
         h_y1 = max(path.cy for path in horizontal)
         grid_height = max(h_y1 - h_y0, 1.0)
+    # A single-row table is shorter than the usual 30 pt separator minimum;
+    # without taller separators its own ruled height sets the minimum.
+    minimum_vertical = 30.0 if vertical_seeds else max(8.0, min(30.0, grid_height * 0.90))
     vertical = [
         path
         for path in paths
-        if path.width <= thickness and path.height >= max(30.0, grid_height * 0.50)
+        if path.width <= thickness and path.height >= max(minimum_vertical, grid_height * 0.50)
     ]
     x_edges = _cluster_edges([path.cx for path in vertical], tolerance=max(2.0, thickness))
     y_edges = _cluster_edges([path.cy for path in horizontal], tolerance=max(2.0, thickness))
     if len(x_edges) < 2 or len(y_edges) < 2:
+        return _detect_rectangular_grid(paths, limit)
+    if (not allow_single_cell and len(x_edges) == 2 and len(y_edges) == 2
+            and max(y_edges) - min(y_edges) < page.bbox.height * 0.12):
+        # One short ruled box is a frame (callout, boxed note) as often as a
+        # table; compact multi-cell grids are kept.
         return _detect_rectangular_grid(paths, limit)
     x0 = min(path.x0 for path in horizontal + vertical)
     y0 = min(path.y0 for path in horizontal + vertical)
@@ -446,7 +473,16 @@ def _cell_text_preserving_vertical_lines(
     """
     visible = [token for token in tokens if token.text.strip()]
     single_glyphs = [token for token in visible if len(token.text.strip()) == 1]
-    if len(single_glyphs) >= 5:
+    visible_ids = {id(token) for token in visible}
+    # Rotated text (glyphs turned 90/270 degrees) is one vertical line whose
+    # token order already follows the reading direction; only upright
+    # letters stacked one per line are serialized as a glyph column.
+    rotated_line = any(
+        line.direction == WritingDirection.TOP_TO_BOTTOM
+        and sum(id(token) in visible_ids for token in line.tokens) >= 0.7 * len(visible)
+        for line in lines
+    )
+    if len(single_glyphs) >= 5 and not rotated_line:
         median_width = median(token.bbox.width for token in single_glyphs)
         median_height = median(token.bbox.height for token in single_glyphs)
         centers_x = [token.bbox.cx for token in single_glyphs]
@@ -456,23 +492,41 @@ def _cell_text_preserving_vertical_lines(
         vertically_spaced = vertical_span >= median_height * 4.0
         if narrow_column and vertically_spaced and len(single_glyphs) >= len(visible) * 0.7:
             ordered = sorted(single_glyphs, key=lambda token: (token.bbox.cy, token.bbox.cx))
-            return "<br>".join(token.text.strip() for token in ordered)
+            # Line breaks are content; the renderer owns their Markdown form.
+            return "\n".join(token.text.strip() for token in ordered)
     token_ids = {id(token) for token in tokens}
     if not token_ids:
         return ""
     fragments: list[str] = []
     assigned_ids: set[int] = set()
+    raised = _raised_mark_lines(lines, token_ids)
     for line in sorted(lines, key=lambda item: (item.bbox.y0, item.bbox.x0)):
+        if id(line) in raised.marks:
+            continue
         line_tokens = [token for token in line.tokens if id(token) in token_ids]
         if not line_tokens:
             continue
         assigned_ids.update(id(token) for token in line_tokens)
+        extra = raised.attached.get(id(line), [])
+        if extra:
+            # Backticks, quotes and degree signs sit above the x-height and
+            # were split into their own line; put them back in x order.
+            assigned_ids.update(id(token) for token in extra)
+            merged = sorted([*line_tokens, *extra], key=lambda token: token.bbox.x0)
+            fragment = (join_native_cell_tokens(merged)
+                        if all(len(token.text.strip()) <= 1 for token in merged)
+                        else join_table_tokens(merged))
+            if fragment:
+                fragments.append(fragment)
+            continue
         visible_line_ids = {id(token) for token in line.tokens if token.text.strip()}
         selected_visible_ids = {id(token) for token in line_tokens if token.text.strip()}
-        if visible_line_ids and visible_line_ids.issubset(selected_visible_ids):
+        if (visible_line_ids and visible_line_ids.issubset(selected_visible_ids)
+                and _same_glyphs(line.text, line.tokens)):
             # PDFium's line assembly already preserves punctuation placement,
             # baseline offsets and intra-word spacing. Keep that source text
-            # when the cell owns the complete line.
+            # when the cell owns the complete line and the text is exactly
+            # those glyphs (textpage reconciliation can span other columns).
             fragment = line.text.strip()
         else:
             ordered_line_tokens = sorted(line_tokens, key=lambda token: token.bbox.x0)
@@ -489,6 +543,49 @@ def _cell_text_preserving_vertical_lines(
     if unassigned:
         fragments.append(join_table_tokens(unassigned))
     return " ".join(fragment for fragment in fragments if fragment).strip()
+
+
+_RAISED_MARKS = frozenset("`'\"´^~°ºª’‘“”")
+
+
+@dataclass
+class _RaisedMarks:
+    marks: set[int]
+    attached: dict[int, list]
+
+
+def _raised_mark_lines(lines: list[TextLine], token_ids: set[int]) -> _RaisedMarks:
+    """Lines made only of raised marks, attached to the line right below.
+
+    The native line builder groups glyphs by vertical overlap; a backtick or
+    quote drawn above the x-height can end up as its own short line, which a
+    top-to-bottom join would move in front of the whole word it encloses.
+    """
+    owned = [(line, [token for token in line.tokens if id(token) in token_ids]) for line in lines]
+    owned = [(line, tokens) for line, tokens in owned if tokens]
+    result = _RaisedMarks(set(), {})
+    for line, tokens in owned:
+        visible = [token for token in tokens if token.text.strip()]
+        if not visible or not all(token.text.strip() in _RAISED_MARKS for token in visible):
+            continue
+        targets = [
+            other for other, other_tokens in owned
+            if other is not line and other_tokens
+            and not all(token.text.strip() in _RAISED_MARKS for token in other_tokens if token.text.strip())
+            and line.bbox.height <= 0.6 * max(other.bbox.height, 1.0)
+            and min(line.bbox.x1, other.bbox.x1) - max(line.bbox.x0, other.bbox.x0) > 0
+            and -2.0 <= other.bbox.y0 - line.bbox.y0 <= 0.8 * other.bbox.height
+        ]
+        if not targets:
+            continue
+        target = min(targets, key=lambda other: abs(other.bbox.y0 - line.bbox.y0))
+        result.marks.add(id(line))
+        result.attached.setdefault(id(target), []).extend(visible)
+    return result
+
+
+def _same_glyphs(text: str, tokens: list) -> bool:
+    return "".join(text.split()) == "".join("".join(token.text for token in tokens).split())
 
 
 def _segment_exists_at_x(

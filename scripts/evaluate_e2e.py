@@ -3,7 +3,8 @@
 E2E benchmark runner.
 
 Runs PdfTextExtractor with the specified OCR engine on a corpus PDF,
-saves the extracted Markdown and a run manifest (schema v2).
+saves the extracted Markdown and a run manifest (schema v2). --save-features
+also saves the structured document and a diagnostic report from the same extraction.
 
 Usage (Windows server):
     python scripts\\evaluate_e2e.py ^
@@ -162,7 +163,16 @@ def _diagnostic_reasons(diag) -> tuple[list[str], list[str]]:
     return partial, complexity
 
 
-def _build_config(engine: str, mode: str, language: str, page_indices: tuple | None, provider: str | None = None):
+def _selected_page_numbers(config, document) -> list[int]:
+    """Return the requested 1-based page scope, retaining pages with no output."""
+    if config.page_indices is not None:
+        return sorted({int(index) + 1 for index in config.page_indices})
+    return sorted({int(page.page_index) + 1 for page in document.pages})
+
+
+def _build_config(engine: str, mode: str, language: str, page_indices: tuple | None,
+                  provider: str | None = None, rapidocr_model_size: str | None = None,
+                  use_gpu: bool = False):
     """Build an ExtractorConfig for the given engine and extraction mode.
 
     render_scale is set per-engine via best_ocr_render_scale(). Override with
@@ -177,7 +187,8 @@ def _build_config(engine: str, mode: str, language: str, page_indices: tuple | N
     base = best_extraction_config(language=language, preserve_headers=False)
     render_scale_env = os.environ.get("OCR_RENDER_SCALE")
     render_scale = float(render_scale_env) if render_scale_env else best_ocr_render_scale(engine)
-    config = replace(base, ocr_engine=engine, ocr_provider=provider, mode=ExtractionMode(mode), ocr_render_scale=render_scale)
+    config = replace(base, ocr_engine=engine, ocr_provider=provider, mode=ExtractionMode(mode),
+                     ocr_render_scale=render_scale, rapidocr_model_size=rapidocr_model_size, use_gpu=use_gpu)
     if page_indices is not None:
         config = replace(config, page_indices=page_indices)
     return config
@@ -204,8 +215,25 @@ def _parse_pages_arg(pages_arg: str) -> tuple[int, ...]:
     return tuple(sorted(set(indices)))
 
 
+def _save_features(document, output_dir: Path, engine_slug: str, run_id: str) -> dict[str, str]:
+    """Serialize features already extracted; never opens or extracts the PDF again."""
+    from structured_pdf_text.atomic_io import atomic_create_text
+    from structured_pdf_text.diagnostics.report import document_report
+    paths = {
+        "structured_document": output_dir / f"features_{engine_slug}_{run_id}.json",
+        "diagnostic_report": output_dir / f"diagnostics_{engine_slug}_{run_id}.txt",
+    }
+    payload = json.dumps(document.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    diagnostic = document_report(document) + "\n"
+    atomic_create_text(paths["structured_document"], payload)
+    atomic_create_text(paths["diagnostic_report"], diagnostic)
+    return {key: str(path) for key, path in paths.items()}
+
+
 def main() -> int:
     """Entry point: extract a PDF with one OCR engine and save Markdown + run manifest."""
+    from structured_pdf_text.ocr.registry import public_engines, public_providers
+
     ap = argparse.ArgumentParser(
         description="Run pdfextractor E2E pipeline and save output (Fase 8)."
     )
@@ -213,10 +241,13 @@ def main() -> int:
     ap.add_argument(
         "--engine",
         default="easyocr",
-        choices=["easyocr", "paddle", "rapidocr", "tesseract"],
+        choices=public_engines(),
         help="OCR family (default: easyocr); choose RapidOCR provider with --provider",
     )
-    ap.add_argument("--provider", choices=["onnxruntime", "openvino"], default=None)
+    ap.add_argument("--provider", choices=public_providers(), default=None)
+    ap.add_argument("--gpu", action="store_true", help="Request CUDA and record the effective device")
+    ap.add_argument("--rapidocr-model-size", choices=["medium", "small"], default=None,
+                    help="RapidOCR PP-OCRv6 model size (default: medium)")
     ap.add_argument(
         "--mode",
         default="balanced",
@@ -232,6 +263,10 @@ def main() -> int:
     ap.add_argument("--pages", default=None, help="Page range: '1-10' or '1,5,10'")
     ap.add_argument("--language", default="pt")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--save-features", action="store_true",
+                    help="Save structured JSON and diagnostics from the same extraction")
+    ap.add_argument("--retain-native-evidence", action="store_true",
+                    help="Retain native characters/objects in --save-features JSON (uses more memory)")
     ap.add_argument(
         "--allow-partial",
         action="store_true",
@@ -251,6 +286,17 @@ def main() -> int:
     md_path = args.output_dir / f"extracted_{engine_slug}_{run_id}.md"
     manifest_path = args.output_dir / f"manifesto_e2e_{engine_slug}_{run_id}.json"
 
+    targets = [md_path, manifest_path]
+    if args.save_features:
+        targets.extend(args.output_dir / f"{prefix}_{engine_slug}_{run_id}.{suffix}"
+                       for prefix, suffix in (("features", "json"), ("diagnostics", "txt")))
+    if any(path.exists() for path in targets):
+        print("ERROR: extraction artifacts already exist; choose another run ID or output directory", file=sys.stderr)
+        return 1
+    if args.retain_native_evidence and not args.save_features:
+        print("ERROR: --retain-native-evidence requires --save-features", file=sys.stderr)
+        return 1
+
     if not args.pdf.exists():
         print(f"ERROR: PDF not found: {args.pdf}", file=sys.stderr)
         return 1
@@ -265,7 +311,12 @@ def main() -> int:
     page_indices = _parse_pages_arg(args.pages) if args.pages else None
 
     try:
-        config = _build_config(args.engine, args.mode, args.language, page_indices, args.provider)
+        if args.rapidocr_model_size and args.engine != "rapidocr":
+            raise ValueError("--rapidocr-model-size requires --engine rapidocr")
+        config = _build_config(args.engine, args.mode, args.language, page_indices, args.provider,
+                               args.rapidocr_model_size, args.gpu)
+        if args.retain_native_evidence:
+            config = replace(config, retain_native_evidence=True)
     except Exception as exc:
         print(f"ERROR: cannot build config: {exc}", file=sys.stderr)
         return 1
@@ -377,8 +428,8 @@ def main() -> int:
             "page_count": 0,
             "pages": [],
         }
-        from structured_pdf_text.atomic_io import atomic_write_json
-        atomic_write_json(manifest_path, manifest)
+        from structured_pdf_text.atomic_io import atomic_create_text
+        atomic_create_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         print(f"\nERROR manifest: {manifest_path}")
         return 1
 
@@ -386,8 +437,9 @@ def main() -> int:
     from structured_pdf_text.renderers.markdown import render_markdown
     # This artifact is for page-aligned diagnostics and structural metrics.
     md_text = render_markdown(document, diagnostic=True)
-    from structured_pdf_text.atomic_io import atomic_write_text
-    atomic_write_text(md_path, md_text)
+    from structured_pdf_text.atomic_io import atomic_create_text
+    feature_paths = _save_features(document, args.output_dir, engine_slug, run_id) if args.save_features else {}
+    atomic_create_text(md_path, md_text)
 
     # --- Build per-page entries (schema v2) ---
     page_entries = []
@@ -475,6 +527,7 @@ def main() -> int:
     memory_stats.update(memory_sampler.as_dict())
 
     from structured_pdf_text.benchmark_protocol import protocol_manifest
+    selected_page_numbers = _selected_page_numbers(config, document)
     manifest = {
         "schema_version": "2.0",
         "run_id": run_id,
@@ -492,6 +545,7 @@ def main() -> int:
         ),
         "pdf_path": str(args.pdf),
         "pdf_sha256": _sha256_file(args.pdf),
+        "selected_pages": selected_page_numbers,
         "document_status": doc_status_raw,
         "benchmark_status": benchmark_status,
         "document_warnings": doc_warnings,
@@ -535,6 +589,8 @@ def main() -> int:
             "warm_page_p95_s": round(sorted(page_times[1:])[int(0.95 * (len(page_times[1:]) - 1))], 4) if len(page_times) > 2 else None,
         },
         "extracted_markdown": str(md_path),
+        **feature_paths,
+        "retain_native_evidence": config.retain_native_evidence,
         "timing_note": (
             "per-page elapsed_s is the wall-clock interval between progress callbacks "
             "(render + OCR + assembly combined). Last page interval is closed immediately "
@@ -543,8 +599,7 @@ def main() -> int:
         "pages": page_entries,
     }
 
-    from structured_pdf_text.atomic_io import atomic_write_json
-    atomic_write_json(manifest_path, manifest)
+    atomic_create_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
     if not args.quiet:
         n_pages = len(document.pages)

@@ -10,12 +10,9 @@ import inspect
 import math
 import re
 import time
-import unicodedata
-from collections import Counter
+from uuid import uuid4
 from collections.abc import Callable
 from dataclasses import asdict, replace
-from decimal import Decimal
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +27,12 @@ from .config import (
 )
 from .document import (
     Baseline,
+    PageLink,
     ComplexityReason,
     DocumentMetadata,
     EvidenceRef,
     LayoutRegion,
     OcrToken,
-    OcrProvenance,
     PageDiagnostics,
     PageStrategy,
     RegionDecision,
@@ -49,13 +46,32 @@ from .document import (
     WritingDirection,
 )
 from .errors import (
+    ExtractionCancelled,
     FatalExtractionError,
     raise_if_resource_exhausted,
 )
 from .evidence.complexity import ComplexityAnalyzer
 from .memory import process_memory_snapshot
-from .ocr.models import get_profile
 from .evidence.decision import assess_region_recovery
+from .fusion.conservation import (
+    _collect_token_critical_fingerprint,
+    _critical_surface_preserved,
+    _emit_conservation_warning,
+    _extract_protected_semantic_tokens,
+    _extract_signed_numeric_critical_values,
+    _extract_structural_critical_values,
+    _refinement_conserves_content,
+    _similarity_key,
+)
+from .fusion.integrator import (
+    IntegrationRejected,
+    NativeOCRIntegrator,
+    best_figure_region as _best_figure_region,
+    cell_evidence_snapshot,
+    merge_ocr_region_tokens_into_table_cells as _merge_regions_into_table_cells,
+    ocr_tokens_snapshot,
+    replace_tokens_in_box as _replace_tokens_in_box,
+)
 from .fusion.token_fusion import fuse_native_and_ocr
 from .layout.engine import NativeHeuristicLayoutEngine
 from .layout.regions import full_page_text_region, regions_from_predictions
@@ -65,6 +81,11 @@ from .ocr.engine import OcrEngine
 from .ocr.candidate_fusion import recognize_page_with_tiles
 from .ocr.candidate_fusion import OcrCandidateFusionEngine, OcrCandidateResult
 from .ocr.reconstruct import reconstruct_ocr_lines
+from .ocr.pipeline.contracts import WorkGoal
+from .ocr.pipeline.coordinator import OCRPageFacade, PageCoordinator
+from .ocr.pipeline.diagnostics import LegacyDiagnosticsProjector
+from .ocr.pipeline.policies import LEGACY_COMPATIBILITY_RECOVERY_PROFILE
+from .ocr.pipeline.cancellation import CancellationToken
 from .ocr.critical_data import CriticalDataRefiner
 from .ocr.recovery import (
     OcrRegionRefiner,
@@ -73,17 +94,22 @@ from .ocr.recovery import (
 )
 from .ocr.quality import assess_ocr_quality
 from .tables.detector import detect_tables_native
-from .tables.visual import detect_visual_table
+from .tables.visual import detect_visual_table, detect_visual_table_in_region
 from .tables.validation import (
     build_table_construction_diagnostics,
     validate_table_geometry,
 )
 from .tables.text_tracks import assess_borderless_region
 from .tables.text_join import join_table_tokens
+from .tables.grid_repair import repair_missing_dividers
+from .tables.value_surfaces import harmonize_value_surfaces
+from .tables.ocr_lines import _rebuild_table_ocr_lines, _merge_short_table_fragments
+from .native.reading_frame import to_upright_frame, upside_down
 from .text.line_detector import lines_to_text, reconstruct_native_lines, spacing_diagnostics
 from .visibility import (
     characters_inside_page,
     characters_occluded,
+    characters_without_ink,
     detect_opaque_occlusion_boxes,
 )
 from .geometry import BBox
@@ -95,29 +121,89 @@ class PdfTextExtractor:
         config: ExtractorConfig | None = None,
         layout_engine: Any | None = None,
         ocr_engine: OcrEngine | None = None,
+        *,
+        ocr_pipeline: Any | None = None,
     ) -> None:
+        if ocr_engine is not None and ocr_pipeline is not None:
+            raise ValueError("Pass either ocr_engine or ocr_pipeline, never both")
         self.config = config or ExtractorConfig()
         self.complexity_analyzer = ComplexityAnalyzer()
         self.layout_engine = layout_engine or NativeHeuristicLayoutEngine()
-        self.ocr_engine = ocr_engine
-        self._ocr_factory_pending = ocr_engine is None and _ocr_enabled(self.config)
+        self.ocr_engine = None
+        from .ocr.pipeline.adapters import adapt_injection
+        self._ocr_pipeline = adapt_injection(
+            pipeline=ocr_pipeline, ocr_engine=ocr_engine, config=self.config,
+        )
+        self._provided_pipeline = ocr_pipeline is not None
+        self._ocr_factory_pending = self._ocr_pipeline is None and _ocr_enabled(self.config)
+        self._page_coordinator: PageCoordinator | None = None
+        self._extraction_id = uuid4().hex
+        self._document_id = uuid4().hex
         self._closed = False
+        self._active_cancellation_token: CancellationToken | None = None
 
     def _ensure_ocr_engine(self) -> None:
         if self._closed:
             raise RuntimeError("PdfTextExtractor is closed")
-        if self.ocr_engine is None and self._ocr_factory_pending:
-            from .ocr.factory import build_ocr_backend
-            self.ocr_engine = build_ocr_backend(self.config)
+        if self._ocr_pipeline is not None:
+            return
+        if self._ocr_factory_pending:
+            from .ocr.factory import build_ocr_pipeline
+            self._ocr_pipeline = build_ocr_pipeline(self.config)
             self._ocr_factory_pending = False
+
+    def _ensure_page_ocr(self, source, native_page, page_index: int) -> None:
+        if self._active_cancellation_token is not None:
+            self._active_cancellation_token.check()
+        self._ensure_ocr_engine()
+        if self._ocr_pipeline is None:
+            return
+        if self._page_coordinator is not None:
+            same_page = self._page_coordinator.page_index == page_index
+            if not same_page:
+                self._page_coordinator.close()
+                self._page_coordinator = None
+        if self._page_coordinator is None:
+            descriptor = self._ocr_pipeline.descriptor
+            reset_diagnostics = getattr(self._ocr_pipeline, "reset_page_diagnostics", None)
+            if callable(reset_diagnostics):
+                reset_diagnostics()
+            reset_cancellation = getattr(self._ocr_pipeline, "reset_cancellation", None)
+            if callable(reset_cancellation):
+                reset_cancellation()
+            self._page_coordinator = PageCoordinator(
+                self._ocr_pipeline,
+                source,
+                extraction_id=self._extraction_id,
+                document_id=self._document_id,
+                selection=descriptor.selection,
+                page_index=page_index,
+                page_bbox=native_page.bbox,
+                rotation=native_page.objects.rotation,
+                quality_policy=effective_ocr_quality_policy(self.config),
+                security_limits=self.config.security_limits,
+                cancellation_token=self._active_cancellation_token,
+            )
+        self.ocr_engine = OCRPageFacade(self._page_coordinator)
+
+    def _close_page_coordinator(self) -> None:
+        if self._page_coordinator is not None:
+            self._page_coordinator.close()
+            self._page_coordinator = None
 
     def close(self) -> None:
         """Release resources held by the OCR backend (e.g. the Paddle subprocess)."""
         if self._closed:
             return
-        if self.ocr_engine is not None and hasattr(self.ocr_engine, "close"):
-            self.ocr_engine.close()
+        cancel = getattr(self._ocr_pipeline, "cancel", None)
+        if callable(cancel):
+            cancel()
+        self._close_page_coordinator()
+        close_target = self._ocr_pipeline
+        if close_target is not None and hasattr(close_target, "close"):
+            close_target.close()
         self.ocr_engine = None
+        self._ocr_pipeline = None
         self._ocr_factory_pending = False
         self._closed = True
 
@@ -133,13 +219,19 @@ class PdfTextExtractor:
         password: str | None = None,
         *,
         progress_callback: Callable[[int, int], None] | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> StructuredDocument:
         """Extract a document and classify resource failures at the API boundary."""
+        if cancellation_token is not None and not isinstance(cancellation_token, CancellationToken):
+            raise TypeError("cancellation_token must be a CancellationToken or None")
+        token = cancellation_token or CancellationToken()
+        self._active_cancellation_token = token
         try:
             return self._extract_impl(
                 path,
                 password=password,
                 progress_callback=progress_callback,
+                cancellation_token=token,
             )
         except FatalExtractionError:
             raise
@@ -150,6 +242,9 @@ class PdfTextExtractor:
                 details=_process_memory_snapshot(),
             )
             raise
+        finally:
+            self._close_page_coordinator()
+            self._active_cancellation_token = None
 
     def _extract_impl(
         self,
@@ -157,9 +252,14 @@ class PdfTextExtractor:
         password: str | None = None,
         *,
         progress_callback: Callable[[int, int], None] | None = None,
+        cancellation_token: CancellationToken,
     ) -> StructuredDocument:
         if self._closed:
             raise RuntimeError("PdfTextExtractor is closed")
+        cancellation_token.check()
+        self._close_page_coordinator()
+        self._extraction_id = uuid4().hex
+        self._document_id = uuid4().hex
         pages = []
         document_start = time.perf_counter()
         memory_start = _process_memory_snapshot()
@@ -173,6 +273,7 @@ class PdfTextExtractor:
                 raise RuntimeError("source.open() did not return a DocumentContext")
             page_indices = _selected_page_indices(self.config.page_indices, context.page_count)
             for page_index in page_indices:
+                cancellation_token.check()
                 start = time.perf_counter()
                 if progress_callback is not None:
                     progress_callback(len(pages) + 1, len(page_indices))
@@ -180,8 +281,6 @@ class PdfTextExtractor:
                 ocr_render_scale = self.config.effective_ocr_render_scale()
                 source_metrics_start = source.metrics_snapshot()
                 timings: dict[str, float] = {}
-                if self.ocr_engine is not None and hasattr(self.ocr_engine, "reset_page_diagnostics"):
-                    self.ocr_engine.reset_page_diagnostics()
                 native_start = time.perf_counter()
                 try:
                     native_page = source.extract_page(page_index)
@@ -197,6 +296,7 @@ class PdfTextExtractor:
                     elapsed_ms = (time.perf_counter() - start) * 1000
                     pages.append(_failed_page(page_index, exc, elapsed_ms))
                     continue
+                cancellation_token.check()
                 timings["native_extract_ms"] = (time.perf_counter() - native_start) * 1000
                 warnings: list[str] = []
                 partial_reasons: list[str] = []
@@ -259,33 +359,75 @@ class PdfTextExtractor:
                 opaque_occlusion_boxes: list[BBox] = []
                 redacted_character_count = 0
 
-                if self.config.enable_experimental_occlusion_redaction:
-                    opaque_occlusion_boxes = detect_opaque_occlusion_boxes(
-                        native_page,
-                        rendered_page,
-                    )
-                    visible_characters, redacted_character_count = characters_occluded(
+                inkless_character_count = 0
+
+                if self.config.enable_experimental_occlusion_redaction and rendered_page is not None:
+                    # Paint-order check per glyph, in the modes that render:
+                    # covered, same-color, clipped or invisible glyphs leave no
+                    # ink, while text drawn over a solid fill remains visible.
+                    hidden_glyphs = source.hidden_glyphs(
+                        page_index,
                         visible_characters,
-                        opaque_occlusion_boxes,
-                    )
+                        native_page.bbox,
+                        native_page.objects.rotation,
+                    ) if visible_characters else frozenset()
+                    if hidden_glyphs is not None:
+                        visible_characters, inkless_character_count = characters_without_ink(
+                            visible_characters,
+                            hidden_glyphs,
+                        )
+                        redacted_character_count = inkless_character_count
+                    else:
+                        # Pixel heuristic for PDFium builds that cannot attribute
+                        # glyphs to text objects (it mistakes light text on
+                        # light fills for redaction, hence only a fallback).
+                        opaque_occlusion_boxes = detect_opaque_occlusion_boxes(
+                            native_page,
+                            rendered_page,
+                        )
+                        visible_characters, redacted_character_count = characters_occluded(
+                            visible_characters,
+                            opaque_occlusion_boxes,
+                        )
 
                 timings["visibility_ms"] = (
                     time.perf_counter() - visibility_start
                 ) * 1000
 
                 # The PDF textpage contains the original native text,
-                # including characters that experimental occlusion detection
-                # may just have removed. Never reconcile against that
-                # unfiltered textpage after any character was suppressed.
+                # including characters that were just suppressed. Never
+                # reconcile against that unfiltered textpage; after any
+                # suppression, rebuild it from the kept characters (their
+                # concatenation is the textpage text), so spacing recovery
+                # still works but rejected glyphs cannot come back.
                 textpage_reconciliation_disabled_for_redaction = (
                     (redacted_character_count > 0 or outside_page_character_count > 0)
                 )
 
-                textpage_for_reconciliation = (
-                    None
-                    if textpage_reconciliation_disabled_for_redaction
-                    else native_page.extracted_text
-                )
+                # Every later consumer (layout, tables, figures, fusion) sees
+                # only visible glyphs; rejected evidence cannot be resurrected.
+                # The unfiltered evidence stays available as diagnostics.
+                source_native_page = native_page
+                if textpage_reconciliation_disabled_for_redaction:
+                    kept = {character.char_index for character in visible_characters}
+                    native_page = replace(
+                        native_page,
+                        characters=tuple(visible_characters),
+                        extracted_text="".join(
+                            character.text for character in source_native_page.characters
+                            if character.char_index in kept or character.text.isspace()
+                        ),
+                    )
+                textpage_for_reconciliation = native_page.extracted_text
+
+                # Content drawn upside down (shown upright by /Rotate 180) is
+                # analysed in the frame where its glyphs stand upright, so
+                # layout and reading order do not run from the last line up.
+                reading_frame_turned = upside_down(visible_characters)
+                if reading_frame_turned:
+                    native_page, visible_characters = to_upright_frame(
+                        native_page, tuple(visible_characters),
+                    )
 
                 reconstruct_start = time.perf_counter()
                 native_lines = reconstruct_native_lines(
@@ -400,7 +542,7 @@ class PdfTextExtractor:
                 figure_ocr_requested = bool(_figures_pending_ocr)
                 if ocr_requested or figure_ocr_requested:
                     try:
-                        self._ensure_ocr_engine()
+                        self._ensure_page_ocr(source, native_page, page_index)
                     except FatalExtractionError:
                         raise
                     except Exception as exc:
@@ -499,15 +641,10 @@ class PdfTextExtractor:
                                             overlap=self.config.ocr_tile_overlap,
                                             page_rotation=native_page.objects.rotation,
                                         )
-                                    ocr_passes_total = getattr(
-                                        self.ocr_engine, "last_pass_count", None
-                                    )
-                                    ocr_batches_total = getattr(
-                                        self.ocr_engine, "last_batch_count", None
-                                    )
-                                    ocr_attempt_errors = list(
-                                        getattr(self.ocr_engine, "last_attempt_errors", [])
-                                    )
+                                    operation_metrics = self.ocr_engine.operation_metrics
+                                    ocr_passes_total = operation_metrics.get("passes")
+                                    ocr_batches_total = operation_metrics.get("batches")
+                                    ocr_attempt_errors = list(operation_metrics.get("attempt_errors", []))
                                 else:
                                     (
                                         ocr_tokens,
@@ -601,10 +738,13 @@ class PdfTextExtractor:
                         page_rotation=native_page.objects.rotation,
                         warnings=warnings,
                         images=_figures_pending_ocr,
+                        integration_tokens=ocr_tokens,
+                        integration_regions=regions,
                     )
                     if any(item.startswith("figure_ocr_failed:") for item in warnings):
                         partial_reasons.append("figure_ocr_unavailable")
                     if figure_refinements:
+                        figure_integrator = NativeOCRIntegrator()
                         for (
                             box,
                             all_lines,
@@ -614,15 +754,20 @@ class PdfTextExtractor:
                             passes,
                             batches,
                         ) in figure_refinements:
-                            ocr_tokens = _replace_tokens_in_box(ocr_tokens, box, all_tokens)
-                            figure_ocr_bindings.append((box, figure_lines, figure_tokens))
-                            _bind_figure_ocr_to_regions(
-                                regions,
-                                box,
-                                figure_lines,
-                                figure_tokens,
-                            )
-                            ocr_figure_tokens += len(all_tokens)
+                            if isinstance(self.ocr_engine, OCRPageFacade):
+                                figure_applied = bool(all_tokens)
+                            else:
+                                ocr_tokens, figure_applied = figure_integrator.apply_figure_refinement(
+                                    tokens=ocr_tokens,
+                                    box=box,
+                                    replacement_tokens=all_tokens,
+                                    regions=regions,
+                                    figure_lines=figure_lines,
+                                    figure_tokens=figure_tokens,
+                                )
+                            if figure_applied:
+                                figure_ocr_bindings.append((box, figure_lines, figure_tokens))
+                                ocr_figure_tokens += len(all_tokens)
                             ocr_passes_total = (ocr_passes_total or 0) + passes
                             ocr_batches_total = (ocr_batches_total or 0) + batches
                         ocr_tokens = _deduplicate_region_ocr_tokens(ocr_tokens)
@@ -646,7 +791,7 @@ class PdfTextExtractor:
                     if not blank_page_ocr:
                         partial_reasons.append("ocr_no_text")
 
-                if region_ocr_requested:
+                if region_ocr_requested and not isinstance(self.ocr_engine, OCRPageFacade):
                     for region in selected_regions:
                         region.ocr_tokens = [
                             token for token in ocr_tokens if _line_in_box(token, region.bbox)
@@ -665,9 +810,10 @@ class PdfTextExtractor:
                             )
                             if original_candidate:
                                 embedded_image_tokens = len(original_candidate)
-                                ocr_tokens = list(OcrCandidateFusionEngine().fuse([
-                                    OcrCandidateResult("full-page", "full-page", tuple(ocr_tokens), _ocr_token_score(ocr_tokens), type(self.ocr_engine).__name__),
-                                    OcrCandidateResult("embedded-image", "embedded-image", tuple(original_candidate), _ocr_token_score(original_candidate), type(self.ocr_engine).__name__),
+                                score = self.ocr_engine.token_refinement_policy.token_score
+                                ocr_tokens = list(OcrCandidateFusionEngine(self.ocr_engine.fusion_policy).fuse([
+                                    OcrCandidateResult("full-page", "full-page", tuple(ocr_tokens), score(ocr_tokens), self.ocr_engine.identity.engine),
+                                    OcrCandidateResult("embedded-image", "embedded-image", tuple(original_candidate), score(original_candidate), self.ocr_engine.identity.engine),
                                 ]).tokens)
                         except FatalExtractionError:
                             raise
@@ -783,7 +929,6 @@ class PdfTextExtractor:
                 # Recompute alignment after refinements so diagnostics and
                 # supplemental text describe the final OCR evidence.
                 if ocr_tokens:
-                    ocr_tokens = _attach_ocr_provenance(ocr_tokens, self.ocr_engine)
                     ocr_lines = reconstruct_ocr_lines(
                         ocr_tokens,
                         page_index,
@@ -831,7 +976,8 @@ class PdfTextExtractor:
                     tables = detect_tables_native(
                         native_page,
                         regions,
-                        allow_textpage_recovery=outside_page_character_count == 0,
+                        # The filtered view's textpage holds visible glyphs only.
+                        allow_textpage_recovery=True,
                     ) if self.config.enable_tables else []
                     _clear_occluded_table_cells(tables, opaque_occlusion_boxes)
                 except FatalExtractionError:
@@ -849,15 +995,39 @@ class PdfTextExtractor:
                     )
                     partial_reasons.append("native_table_detection_unavailable")
                 table_ocr_overrides: dict[str, tuple[list[Any], list[OcrToken]]] = {}
-                visual_table = None
-                if not tables and self.config.enable_tables and rendered_page is not None:
+                # VQ-09: Run visual detection even when native tables exist, but only
+                # in image areas not already covered by a native table bbox.  This
+                # allows hybrid pages (e.g. V5-P019/P024) to have both a native-ruled
+                # table and a separate raster table on the same page.
+                # Thin ruling lines disappear in the complexity thumbnail.
+                # Reuse the OCR raster already rendered for authorized work;
+                # this neither schedules OCR nor renders a native-only page.
+                table_structure_image = ocr_image if ocr_image is not None else rendered_page
+                _should_run_visual = (
+                    self.config.enable_tables
+                    and table_structure_image is not None
+                    and _has_uncovered_image_area(native_page, tables)
+                )
+                # VQ-22: detect multiple visual tables — one attempt per uncovered
+                # image region. The full-page call is preserved as the first attempt
+                # (covers single-table pages and pages with one raster table);
+                # subsequent attempts crop the page image to each image bbox that is
+                # not already covered by a native or previously detected visual table.
+                _visual_candidates: list = []  # StructuredTable results
+                if _should_run_visual:
+                    structure_tokens = _table_structure_tokens(
+                        ocr_lines, regions, page_index, native_page.bbox,
+                        native_page.objects.rotation,
+                    )
                     try:
                         visual_table = detect_visual_table(
                             native_page,
-                            rendered_page,
-                            tokens=[token for line in ocr_lines for token in line.tokens],
+                            table_structure_image,
+                            tokens=structure_tokens,
                             page_rotation=native_page.objects.rotation,
                         )
+                        if visual_table is not None:
+                            _visual_candidates.append(visual_table)
                     except FatalExtractionError:
                         raise
                     except Exception as exc:
@@ -867,61 +1037,154 @@ class PdfTextExtractor:
                             stage="visual_table_detection",
                             details=_process_memory_snapshot(),
                         )
-                        visual_table = None
                         warnings.append(
                             f"Visual table detection unavailable: {type(exc).__name__}: {exc}"
                         )
                         if self.config.enable_tables or mode in {ExtractionMode.BALANCED, ExtractionMode.OCR}:
                             partial_reasons.append("visual_table_detection_unavailable")
-                    if visual_table is not None:
+
+                # VQ-22: for each image region not yet explained by any detected table,
+                # try a crop-based visual detection to find additional raster tables.
+                if _should_run_visual and table_structure_image is not None:
+                    all_accepted_bboxes = [
+                        f.bbox
+                        for t in tables + _visual_candidates
+                        for f in t.page_fragments
+                        if f.page_index == page_index and f.bbox is not None
+                    ]
+                    for img_obj in native_page.objects.images:
+                        img_box = img_obj.bbox
+                        if img_box is None:
+                            continue
+                        # Skip if already explained by an existing table.
+                        if any(img_box.overlap_ratio(ab) >= 0.50 for ab in all_accepted_bboxes):
+                            continue
+                        # Discover structure in the composed raster with its
+                        # actual crop frame; OCR still uses authorized services.
                         try:
-                            refined = _refine_visual_table_ocr(
-                                engine=self.ocr_engine,
-                                page_image=ocr_image,
-                                page=native_page,
-                                page_index=page_index,
-                                table=visual_table,
-                                native_lines=native_lines,
-                                quality_policy=effective_ocr_quality_policy(self.config).value,
-                                page_rotation=native_page.objects.rotation,
+                            extra_id = f"page-{page_index + 1}:visual-grid-{len(_visual_candidates) + 1}"
+                            extra = detect_visual_table_in_region(
+                                native_page,
+                                table_structure_image,
+                                img_box,
+                                table_id=extra_id,
+                                tokens=structure_tokens,
                             )
+                            if extra is not None:
+                                _visual_candidates.append(extra)
+                                all_accepted_bboxes.append(
+                                    extra.page_fragments[0].bbox
+                                    if extra.page_fragments else None
+                                )
                         except FatalExtractionError:
                             raise
                         except Exception as exc:
                             raise_if_resource_exhausted(
-                                exc,
-                                page_index=page_index,
-                                stage="visual_table_ocr_refinement",
+                                exc, page_index=page_index, stage="visual_table_region_detection",
                                 details=_process_memory_snapshot(),
                             )
-                            refined = None
                             warnings.append(
-                                f"Visual table OCR refinement unavailable: "
-                                f"{type(exc).__name__}: {exc}"
+                                f"Visual table region detection unavailable: {type(exc).__name__}: {exc}"
                             )
-                        if refined is not None:
-                            (
-                                visual_table,
+                            continue
+
+                if _should_run_visual:
+                    from .tables.ocr_tracks import detect_ocr_track_tables
+
+                    try:
+                        _visual_candidates.extend(detect_ocr_track_tables(
+                            native_page, regions, table_structure_image,
+                            tables + _visual_candidates,
+                        ))
+                    except FatalExtractionError:
+                        raise
+                    except Exception as exc:
+                        raise_if_resource_exhausted(exc, page_index=page_index, stage="ocr_table_structure")
+                        warnings.append(f"OCR table structure unavailable: {type(exc).__name__}: {exc}")
+                        partial_reasons.append("ocr_table_structure_unavailable")
+
+                for visual_table in _visual_candidates:
+                    # Discard if the detected visual grid overlaps substantially
+                    # with an already-accepted native table — it is the same table.
+                    visual_bbox = (
+                        visual_table.page_fragments[0].bbox
+                        if visual_table.page_fragments
+                        else None
+                    )
+                    keep = True
+                    if visual_bbox is not None:
+                        for t in tables:
+                            native_bbox = next(
+                                (f.bbox for f in t.page_fragments if f.page_index == page_index and f.bbox),
+                                None,
+                            )
+                            if native_bbox and visual_bbox.overlap_ratio(native_bbox) >= 0.5:
+                                keep = False
+                                break
+                    if not keep:
+                        continue
+                    try:
+                        refined = _refine_visual_table_ocr(
+                            engine=self.ocr_engine,
+                            page_image=table_structure_image,
+                            page=native_page,
+                            page_index=page_index,
+                            table=visual_table,
+                            native_lines=native_lines,
+                            quality_policy=effective_ocr_quality_policy(self.config).value,
+                            page_rotation=native_page.objects.rotation,
+                        )
+                    except FatalExtractionError:
+                        raise
+                    except Exception as exc:
+                        raise_if_resource_exhausted(
+                            exc,
+                            page_index=page_index,
+                            stage="visual_table_ocr_refinement",
+                            details=_process_memory_snapshot(),
+                        )
+                        refined = None
+                        warnings.append(
+                            f"Visual table OCR refinement unavailable: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                    if refined is not None:
+                        (
+                            visual_table,
+                            refined_lines,
+                            refined_tokens,
+                            table_passes,
+                            table_batches,
+                        ) = refined
+                        if refined_lines:
+                            table_ocr_overrides[visual_table.table_id] = (
                                 refined_lines,
                                 refined_tokens,
-                                table_passes,
-                                table_batches,
-                            ) = refined
-                            if refined_lines:
-                                table_ocr_overrides[visual_table.table_id] = (
-                                    refined_lines,
-                                    refined_tokens,
-                                )
-                            ocr_table_tokens = len(refined_tokens)
-                            ocr_passes_total = (ocr_passes_total or 0) + table_passes
-                            ocr_batches_total = (ocr_batches_total or 0) + table_batches
-                        tables = [visual_table]
+                            )
+                        ocr_table_tokens = len(refined_tokens)
+                        ocr_passes_total = (ocr_passes_total or 0) + table_passes
+                        ocr_batches_total = (ocr_batches_total or 0) + table_batches
+                    tables = tables + [visual_table]
+                empty_native_grids = [table for table in tables
+                                      if table.method != TableMethod.VISUAL_MODEL
+                                      and not any(cell.text.strip() for cell in table.cells)]
                 consumed_table_ocr = _merge_ocr_region_tokens_into_table_cells(
                     tables=tables,
                     regions=regions,
                     page_index=page_index,
                 )
                 if consumed_table_ocr:
+                    if table_structure_image is not None and empty_native_grids:
+                        from .ocr.image_views import canonicalize_page_image
+                        from .tables.headers import infer_visual_header_rows
+
+                        canonical = canonicalize_page_image(table_structure_image, native_page.objects.rotation)
+                        try:
+                            for table in empty_native_grids:
+                                table.header_rows = infer_visual_header_rows(table.cells, canonical, native_page.bbox)
+                        finally:
+                            if canonical is not table_structure_image and hasattr(canonical, "close"):
+                                canonical.close()
                     unmatched_ocr_tokens = [
                         token
                         for token in unmatched_ocr_tokens
@@ -937,14 +1200,16 @@ class PdfTextExtractor:
                 table_cell_refinements = 0
                 if self.config.enable_table_cell_ocr and _ocr_enabled(self.config) and tables:
                     try:
-                        self._ensure_ocr_engine()
+                        self._ensure_page_ocr(source, native_page, page_index)
                         cell_image = ocr_image if ocr_image is not None else rendered_page
-                        if cell_image is None:
+                        if cell_image is None and not isinstance(self.ocr_engine, OCRPageFacade):
                             cell_image = source.render_page(
                                 page_index,
                                 scale=safe_render_scale("table_cell_ocr", ocr_render_scale),
                             )
-                        if self.ocr_engine is not None and cell_image is not None:
+                        if self.ocr_engine is not None and (
+                            isinstance(self.ocr_engine, OCRPageFacade) or cell_image is not None
+                        ):
                             table_cell_refinements = _refine_table_cells_ocr(
                                 engine=self.ocr_engine,
                                 page_image=cell_image,
@@ -1024,16 +1289,28 @@ class PdfTextExtractor:
                     actual_strategy = PageStrategy.OCR_CANDIDATE
                 elif (region_ocr_requested or figure_ocr_requested) and ocr_tokens:
                     actual_strategy = PageStrategy.MIXED
-                ocr_any_requested = ocr_requested or figure_ocr_requested
-                easyocr_page_diagnostics = (
+                pipeline_work = (
+                    self._page_coordinator.diagnostics()
+                    if self._page_coordinator is not None
+                    and self._page_coordinator.page_index == page_index
+                    else None
+                )
+                work_summary = pipeline_work["summary"] if pipeline_work is not None else None
+                cell_tokens_added = work_summary["cell_tokens_added"] if work_summary else 0
+                ocr_any_requested = bool(
+                    ocr_requested or figure_ocr_requested
+                    or (work_summary and work_summary["requested"])
+                )
+                if cell_tokens_added and not page_ocr_requested:
+                    actual_strategy = PageStrategy.MIXED
+                ocr_backend_diagnostics = (
                     self.ocr_engine.consume_page_diagnostics()
                     if self.ocr_engine is not None
                     and hasattr(self.ocr_engine, "consume_page_diagnostics")
                     else {
-                        "easyocr_calls": 0,
-                        "easyocr_fallback_count": 0,
-                        "easyocr_fallback_rate": 0.0,
-                        "easyocr_fallback_reasons": [],
+                        "fallback_count": 0,
+                        "fallback_rate": 0.0,
+                        "fallback_reasons": [],
                     }
                 )
                 if not ocr_any_requested:
@@ -1044,15 +1321,29 @@ class PdfTextExtractor:
                     ocr_outcome = "blank_page"
                     ocr_degraded = False
                     ocr_degraded_reasons = []
+                elif _is_successful_empty_optional_figure_ocr(
+                    page_ocr_requested=page_ocr_requested,
+                    region_ocr_requested=region_ocr_requested,
+                    figure_ocr_requested=figure_ocr_requested,
+                    ocr_tokens=ocr_tokens,
+                    region_ocr_stats=ocr_region_stats,
+                    warnings=warnings,
+                    partial_reasons=partial_reasons,
+                ):
+                    # A figure is an optional text source.  A clean empty read
+                    # must not turn an otherwise good native page into a
+                    # degraded OCR result.
+                    ocr_outcome = "no_text"
+                    ocr_degraded = False
+                    ocr_degraded_reasons = []
                 elif ocr_tokens:
-                    # Check if EasyOCR used its readtext() fallback path.
-                    _easyocr_fallback = easyocr_page_diagnostics["easyocr_fallback_count"] > 0
-                    if _easyocr_fallback:
+                    fallback_count = ocr_backend_diagnostics.get("fallback_count", 0)
+                    if fallback_count:
                         ocr_outcome = "recovered"
                         ocr_degraded = True
                         ocr_degraded_reasons = [
-                            "easyocr_readtext_fallback:"
-                            + "; ".join(easyocr_page_diagnostics["easyocr_fallback_reasons"])
+                            "engine_fallback: "
+                            + "; ".join(ocr_backend_diagnostics.get("fallback_reasons", []))
                         ]
                     else:
                         ocr_outcome = "success"
@@ -1066,14 +1357,26 @@ class PdfTextExtractor:
                         if self.ocr_engine is not None and ocr_image is not None
                         else "ocr_unavailable"
                     ]
-                ocr_diag_engine = self.ocr_engine if ocr_any_requested else None
+                if work_summary and work_summary["requested"]:
+                    if not (ocr_requested or figure_ocr_requested):
+                        ocr_outcome = work_summary["outcome"]
+                        ocr_degraded = work_summary["degraded"]
+                        ocr_degraded_reasons = list(work_summary["reasons"])
+                    elif work_summary["degraded"]:
+                        ocr_degraded = True
+                        ocr_degraded_reasons.extend(work_summary["reasons"])
+                        if ocr_outcome == "success":
+                            ocr_outcome = "recovered"
+                    if work_summary["mandatory_failures"]:
+                        partial_reasons.append("ocr_mandatory_work_failed")
+                        warnings.append("Mandatory OCR work failed; see ocr_pipeline_work.summary")
                 diagnostics = PageDiagnostics(
                     page_index=page_index,
                     strategy=actual_strategy,
                     reasons=sorted(complexity.reasons, key=lambda item: item.value),
-                    native_chars=len(native_page.characters),
-                    native_text_length=len(native_page.extracted_text or ""),
-                    ocr_tokens_added=len(ocr_tokens),
+                    native_chars=len(source_native_page.characters),
+                    native_text_length=len(source_native_page.extracted_text or ""),
+                    ocr_tokens_added=len(ocr_tokens) + cell_tokens_added,
                     conflicts=len(fusion.conflicts) if fusion else 0,
                     tables=len(tables),
                     processing_time_ms=elapsed_ms,
@@ -1092,52 +1395,58 @@ class PdfTextExtractor:
                             _bbox_to_dict(box) for box in opaque_occlusion_boxes
                         ],
                         "redacted_native_characters": redacted_character_count,
+                        "inkless_native_characters": inkless_character_count,
+                        "reading_frame_turned_half": reading_frame_turned,
                         "outside_page_native_characters": outside_page_character_count,
                         "layout_engine": type(self.layout_engine).__name__ if len(regions) > 0 else None,
                         "ocr_requested": ocr_any_requested,
                         "ocr_outcome": ocr_outcome,
                         "ocr_degraded": ocr_degraded,
                         "ocr_degraded_reasons": ocr_degraded_reasons,
+                        "ocr_optional_empty": ocr_outcome == "no_text",
                         "ocr_attempt_errors": ocr_attempt_errors,
                         "ocr_quality_policy": effective_ocr_quality_policy(self.config).value,
-                        "ocr_baseline_quality": _quality_to_dict(getattr(ocr_diag_engine, "last_baseline_quality", None)),
-                        "ocr_image_profile": _image_profile_to_dict(getattr(ocr_diag_engine, "last_image_profile", None)),
-                        "easyocr_fallback_used": easyocr_page_diagnostics["easyocr_fallback_count"] > 0,
-                        "easyocr_fallback_reason": "; ".join(easyocr_page_diagnostics["easyocr_fallback_reasons"]) or None,
-                        **easyocr_page_diagnostics,
-                        "ocr_recovery_triggered": bool(getattr(ocr_diag_engine, "last_recovery_triggered", False)),
-                        "ocr_recovery_reasons": list(getattr(ocr_diag_engine, "last_recovery_reasons", [])),
-                        "ocr_selected_variant": getattr(ocr_diag_engine, "last_selected_variant", None),
-                        "ocr_variants_attempted": list(getattr(ocr_diag_engine, "last_variants_attempted", [])),
-                        "ocr_variant_scores": dict(getattr(ocr_diag_engine, "last_variant_scores", {})),
-                        "ocr_variants_succeeded": list(getattr(ocr_diag_engine, "last_variants_succeeded", [])),
+                        "ocr_baseline_quality": ocr_backend_diagnostics.get("baseline_quality"),
+                        "ocr_image_profile": ocr_backend_diagnostics.get("image_profile"),
+                        "ocr_fallback_used": bool(ocr_backend_diagnostics.get("fallback_count", 0)),
+                        "ocr_fallback_reason": "; ".join(ocr_backend_diagnostics.get("fallback_reasons", [])) or None,
+                        # Historical serialized names are projected at the
+                        # compatibility boundary, outside core orchestration.
+                        **LegacyDiagnosticsProjector.public_compatibility_aliases(ocr_backend_diagnostics),
+                        **ocr_backend_diagnostics,
+                        "ocr_recovery_triggered": bool(ocr_backend_diagnostics.get("recovery_triggered", False)),
+                        "ocr_recovery_reasons": list(ocr_backend_diagnostics.get("recovery_reasons", [])),
+                        "ocr_selected_variant": ocr_backend_diagnostics.get("selected_variant"),
+                        "ocr_variants_attempted": list(ocr_backend_diagnostics.get("variants_attempted", [])),
+                        "ocr_variant_scores": dict(ocr_backend_diagnostics.get("variant_scores", {})),
+                        "ocr_variants_succeeded": list(ocr_backend_diagnostics.get("variants_succeeded", [])),
                         "ocr_variants_failed": list(ocr_attempt_errors),
-                        "ocr_candidate_count": getattr(ocr_diag_engine, "last_candidate_count", 0),
-                        "ocr_candidate_metrics": dict(getattr(ocr_diag_engine, "last_candidate_metrics", {})),
+                        "ocr_candidate_count": ocr_backend_diagnostics.get("candidate_count", 0),
+                        "ocr_candidate_metrics": dict(ocr_backend_diagnostics.get("candidate_metrics", {})),
                         "ocr_candidate_quality": {
                             name: float(candidate.get("quality_score", 0.0))
-                            for name, candidate in getattr(ocr_diag_engine, "last_candidate_metrics", {}).items()
+                            for name, candidate in ocr_backend_diagnostics.get("candidate_metrics", {}).items()
                         },
                         "ocr_candidate_coverage": {
                             name: float(candidate.get("spatial_coverage_score", 0.0))
-                            for name, candidate in getattr(ocr_diag_engine, "last_candidate_metrics", {}).items()
+                            for name, candidate in ocr_backend_diagnostics.get("candidate_metrics", {}).items()
                         },
                         "ocr_candidate_line_clusters": {
                             name: int(candidate.get("line_cluster_count", 0))
-                            for name, candidate in getattr(ocr_diag_engine, "last_candidate_metrics", {}).items()
+                            for name, candidate in ocr_backend_diagnostics.get("candidate_metrics", {}).items()
                         },
-                        "ocr_fusion_replacements_attempted": getattr(ocr_diag_engine, "last_fusion_replacements_attempted", 0),
-                        "ocr_fusion_replacements_accepted": getattr(ocr_diag_engine, "last_fusion_replacements_accepted", 0),
-                        "ocr_fusion_replacements_rolled_back": getattr(ocr_diag_engine, "last_fusion_replacements_rolled_back", 0),
-                        "ocr_fusion_lost_clusters": getattr(ocr_diag_engine, "last_fusion_lost_clusters", 0),
-                        "ocr_fusion_conflict_clusters": getattr(ocr_diag_engine, "last_fusion_conflict_clusters", 0),
+                        "ocr_fusion_replacements_attempted": ocr_backend_diagnostics.get("fusion_replacements_attempted", 0),
+                        "ocr_fusion_replacements_accepted": ocr_backend_diagnostics.get("fusion_replacements_accepted", 0),
+                        "ocr_fusion_replacements_rolled_back": ocr_backend_diagnostics.get("fusion_replacements_rolled_back", 0),
+                        "ocr_fusion_lost_clusters": ocr_backend_diagnostics.get("fusion_lost_clusters", 0),
+                        "ocr_fusion_conflict_clusters": ocr_backend_diagnostics.get("fusion_conflict_clusters", 0),
                         # Compatibility alias for the historical diagnostic name.
-                        "ocr_fusion_duplicate_clusters": getattr(ocr_diag_engine, "last_fusion_duplicate_clusters", 0),
-                        "ocr_consensus_replacements": getattr(ocr_diag_engine, "last_consensus_replacements", 0),
-                        "ocr_consensus_insertions": getattr(ocr_diag_engine, "last_consensus_insertions", 0),
-                        "ocr_orientation_selected": easyocr_page_diagnostics.get("orientation_selected"),
-                        "ocr_orientation_attempts": list(easyocr_page_diagnostics.get("orientation_attempts") or []),
-                        "ocr_enhancement_orientation": getattr(ocr_diag_engine, "last_enhancement_orientation", None),
+                        "ocr_fusion_duplicate_clusters": ocr_backend_diagnostics.get("fusion_duplicate_clusters", 0),
+                        "ocr_consensus_replacements": ocr_backend_diagnostics.get("consensus_replacements", 0),
+                        "ocr_consensus_insertions": ocr_backend_diagnostics.get("consensus_insertions", 0),
+                        "ocr_orientation_selected": ocr_backend_diagnostics.get("orientation_selected"),
+                        "ocr_orientation_attempts": list(ocr_backend_diagnostics.get("orientation_attempts") or []),
+                        "ocr_enhancement_orientation": ocr_backend_diagnostics.get("enhancement_orientation"),
                         "ocr_targeted_refinement_regions": [
                             region_id for region_id, stat in {
                                 **ocr_region_stats,
@@ -1160,7 +1469,7 @@ class PdfTextExtractor:
                             region_id for region_id, stat in ocr_region_stats.items()
                             if int(stat.get("resource_exhausted_attempts", 0)) > 0
                         ],
-                        "ocr_early_stop": bool(getattr(ocr_diag_engine, "last_early_stop", False)),
+                        "ocr_early_stop": bool(ocr_backend_diagnostics.get("early_stop", False)),
                         "page_ocr_requested": page_ocr_requested,
                         "region_ocr_requested": region_ocr_requested,
                         "ocr_candidate_region_ids": list(recovery_plan.region_ids),
@@ -1186,6 +1495,7 @@ class PdfTextExtractor:
                             source_metrics_end,
                         ),
                         "ocr_engine": type(self.ocr_engine).__name__ if self.ocr_engine is not None else None,
+                        "ocr_pipeline_work": pipeline_work,
                         "ocr_tile_stats": ocr_tile_stats,
                         "critical_data_refinements": critical_data_refinements,
                         "footnote_refinements": footnote_refinements,
@@ -1195,7 +1505,7 @@ class PdfTextExtractor:
                         "ocr_passes": ocr_passes_total,
                         "ocr_batches": ocr_batches_total,
                         "deskew_angle_deg": (
-                            getattr(self.ocr_engine, "last_deskew_angle", 0.0)
+                            ocr_backend_diagnostics.get("deskew_angle", 0.0)
                             if page_ocr_requested and self.ocr_engine is not None
                             else None
                         ),
@@ -1239,6 +1549,9 @@ class PdfTextExtractor:
                         **complexity.facts,
                     },
                 )
+                # Last: earlier stages rebuild cell text from OCR lines.
+                for table in tables:
+                    harmonize_value_surfaces(table)
                 pages.append(
                     assemble_page(
                         page_index=page_index,
@@ -1250,9 +1563,18 @@ class PdfTextExtractor:
                         # after page-boundary and visual-occlusion filtering.
                         raw_text=lines_to_text(native_lines),
                         native_evidence=(
-                            native_page if self.config.retain_native_evidence else None
+                            source_native_page if self.config.retain_native_evidence else None
                         ),
                         page_rotation=native_page.objects.rotation,
+                        links=[
+                            PageLink(annotation.bbox, annotation.link_uri)
+                            for annotation in native_page.objects.annotations
+                            if annotation.subtype == "link"
+                            and annotation.link_uri
+                            and annotation.bbox is not None
+                        ],
+                        rule_boxes=_rule_boxes(native_page),
+                        stroke_boxes=_stroke_boxes(native_page),
                     )
                 )
             metadata = DocumentMetadata(
@@ -1260,6 +1582,7 @@ class PdfTextExtractor:
                 page_count=context.page_count,
                 pdfium_version=context.pdfium_version,
             )
+        self._close_page_coordinator()
         assemble_start = time.perf_counter()
         document = assemble_document(
             pages=pages,
@@ -1283,59 +1606,25 @@ class PdfTextExtractor:
         }
         document.diagnostics.facts["native_source_calls"] = source.metrics_snapshot()
         document.diagnostics.facts["num_threads"] = _resolve_num_threads(self.config.num_threads)
-        if self.ocr_engine is not None:
-            if hasattr(self.ocr_engine, "identity"):
-                # OCRBackend protocol: emit engine-agnostic identity diagnostics.
-                ident = self.ocr_engine.identity  # type: ignore[union-attr]
-                document.diagnostics.facts["ocr_profile"] = ident.profile
-                document.diagnostics.facts["ocr_engine_identity"] = {
-                    "engine": ident.engine,
-                    "runtime": ident.runtime,
-                    "language": ident.language,
-                    "device": ident.device,
-                    "package_versions": ident.package_versions,
-                }
-            else:
-                # Legacy OcrEngine (Paddle direct, no OCRBackend wrapper):
-                # fall back to the Paddle-specific model profile.
-                profile = get_profile(self.config.paddle_model_profile)
-                document.diagnostics.facts["ocr_profile"] = self.config.paddle_model_profile
-                document.diagnostics.facts["ocr_models"] = {
-                    "detection": profile.detection,
-                    "recognition": profile.recognition,
-                }
+        identity_source = self.ocr_engine or self._ocr_pipeline
+        ident = getattr(identity_source, "identity", None)
+        if ident is not None:
+            document.diagnostics.facts["ocr_profile"] = ident.profile
+            document.diagnostics.facts["ocr_engine_identity"] = {
+                "engine": ident.engine if hasattr(ident, "engine") else ident.selection.engine,
+                "runtime": ident.runtime,
+                "language": ident.language,
+                "device": ident.device,
+                "package_versions": ident.package_versions,
+            }
+        elif identity_source is not None:
+            document.diagnostics.facts["ocr_profile"] = "unknown-injected-engine"
         return document
 
 
 def _process_memory_snapshot() -> dict[str, Any]:
     """Return process RSS metrics with explicit units and collection source."""
     return process_memory_snapshot()
-
-
-def _quality_to_dict(value: Any) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    names = (
-        "score", "sufficient", "recovery_recommended", "character_count",
-        "token_count", "char_weighted_confidence", "median_confidence",
-        "lower_quartile_confidence", "low_confidence_character_ratio",
-        "horizontal_token_ratio", "printable_character_ratio",
-        "alphanumeric_character_ratio", "suspicious_token_ratio",
-        "detection_count", "recognition_count", "recognition_yield",
-        "orientation_incoherent", "reasons",
-    )
-    return {name: list(getattr(value, name)) if name == "reasons" else getattr(value, name) for name in names}
-
-
-def _image_profile_to_dict(value: Any) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    names = (
-        "available", "contrast_span", "grayscale_stddev", "sharpness_score", "noise_score",
-        "median_token_height_px", "low_contrast", "likely_blurred_or_small",
-        "likely_noisy",
-    )
-    return {name: getattr(value, name) for name in names}
 
 
 def _resolve_num_threads(num_threads: int) -> int:
@@ -1382,41 +1671,46 @@ def _backend_supports(engine: Any, capability: str) -> bool:
     return bool(getattr(capabilities, capability, False))
 
 
+def _regional_scale_factors(
+    engine: Any,
+    stage: str,
+    *,
+    quality_policy: str | None,
+    reasons: tuple[str, ...] = (),
+    area_ratio: float = 1.0,
+    fallback: tuple[float, ...] = (1.0,),
+) -> tuple[float, ...]:
+    """Resolve scales from pipeline policy, never from the engine's name."""
+    policy = getattr(engine, "recovery_policy", None) or LEGACY_COMPATIBILITY_RECOVERY_PROFILE
+    choose = getattr(policy, "scale_factors", None)
+    if callable(choose):
+        try:
+            values = tuple(choose(
+                stage, quality_policy=quality_policy, reasons=reasons,
+                area_ratio=area_ratio,
+            ))
+        except (TypeError, ValueError):
+            values = ()
+        if values and all(
+            isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+            for value in values
+        ):
+            return values
+        # A custom/legacy object may expose an unrelated dynamic attribute
+        # named recovery_policy. Preserve injected-engine compatibility from
+        # an explicit profile value rather than inferring from engine identity.
+    compatibility = LEGACY_COMPATIBILITY_RECOVERY_PROFILE.scale_factors(
+        stage, quality_policy=quality_policy, reasons=reasons, area_ratio=area_ratio,
+    )
+    return tuple(compatibility) if compatibility else tuple(fallback)
+
+
 def _backend_capability_facts(engine: Any) -> dict[str, bool]:
     names = (
         "polygons", "direct_recognition", "detector_profiles", "decoder_profiles",
         "orientation_search", "multiple_detectors", "word_beam_search", "native_confidence",
     )
     return {name: _backend_supports(engine, name) for name in names}
-
-
-def _attach_ocr_provenance(tokens: list[OcrToken], engine: Any) -> list[OcrToken]:
-    identity = getattr(engine, "identity", None)
-    engine_name = getattr(identity, "engine", type(engine).__name__ if engine is not None else "unknown")
-    extra = getattr(identity, "extra", {}) or {}
-    result: list[OcrToken] = []
-    for token in tokens:
-        if token.ocr_provenance is not None:
-            result.append(token)
-            continue
-        candidate_id = None
-        if token.provenance and token.provenance.startswith("candidate:"):
-            candidate_id = token.provenance.split(":", 1)[1]
-        result.append(replace(
-            token,
-            ocr_provenance=OcrProvenance(
-                engine=engine_name,
-                candidate_id=candidate_id or "baseline",
-                detector=("dbnet18" if candidate_id and "dbnet" in candidate_id else "craft" if engine_name == "easyocr" else None),
-                recognizer=str(extra.get("recognition_network")) if extra.get("recognition_network") else None,
-                decoder=str(extra.get("decoder")) if extra.get("decoder") else None,
-                preprocessing=(candidate_id,) if candidate_id and candidate_id not in {"default", "full-page"} else (),
-                rotation=float(token.rotation),
-                tile_id=candidate_id.removeprefix("tile:") if candidate_id and candidate_id.startswith("tile:") else None,
-                refinement_kind=(token.provenance if token.provenance and token.provenance not in {"baseline", f"candidate:{candidate_id}"} else None),
-            ),
-        ))
-    return result
 
 
 def _local_fusion_decisions(
@@ -1487,11 +1781,10 @@ def _recognize_dominant_embedded_image(
         pass
     if image.pixel_width < image.bbox.width * scale * 1.15 or image.pixel_height < image.bbox.height * scale * 1.15:
         return []
-    extracted = source.extract_embedded_image(page.page_index, image.object_index)
-    if not extracted:
-        return []
-    bitmap, image_bbox = extracted
-    tokens = _call_page_recognition(engine.recognize_page, bitmap, page_index, image_bbox, quality_policy)
+    # Only request the visible PDF composition through the authorized facade.
+    # The embedded source bitmap may include pixels hidden by clipping or masks.
+    image_bbox = image.bbox
+    tokens = _call_page_recognition(engine.recognize_page, page_image, page_index, image_bbox, quality_policy)
     return [replace(token, provenance="embedded_image_original") for token in tokens]
 
 
@@ -1516,6 +1809,38 @@ def _call_page_recognition(
     return method(image, page_index, bbox, **kwargs)
 
 
+def _is_successful_empty_optional_figure_ocr(
+    *,
+    page_ocr_requested: bool,
+    region_ocr_requested: bool,
+    figure_ocr_requested: bool,
+    ocr_tokens: list[OcrToken],
+    region_ocr_stats: dict[str, dict[str, Any]],
+    warnings: list[str],
+    partial_reasons: list[str],
+) -> bool:
+    """Recognize a clean empty result when only optional figures were read."""
+    optional_regions = (
+        not region_ocr_requested
+        or bool(region_ocr_stats)
+        and all(
+            item.get("kind") == "figure"
+            and item.get("ocr_required") is False
+            and item.get("ocr_failed") is False
+            and item.get("tokens", 0) == 0
+            for item in region_ocr_stats.values()
+        )
+    )
+    return (
+        (figure_ocr_requested or region_ocr_requested)
+        and not page_ocr_requested
+        and optional_regions
+        and not ocr_tokens
+        and not any(item.startswith("figure_ocr_failed:") for item in warnings)
+        and "figure_ocr_unavailable" not in partial_reasons
+    )
+
+
 def _recover_selected_regions(
     engine: Any,
     page_image: Any,
@@ -1529,14 +1854,12 @@ def _recover_selected_regions(
     """Run targeted OCR recovery on regions flagged by the quality gate.
 
     For each region the function constructs a :class:`RegionRefinementRequest`
-    and delegates to :class:`OcrRegionRefiner`.  Regions whose quality reasons
-    include ``"small"``, ``"sparse"``, ``"missing"`` or ``"damaged"`` receive
-    scale factors ``(1.0, 1.5, 2.0)``; all others use only ``(1.0,)``.  The
-    ``quality_reasons`` field is forwarded verbatim to the refiner so they
-    appear in the ``REGION_SELECTED`` debug log entry.
+    and delegates to :class:`OcrRegionRefiner`. The selected pipeline supplies
+    its own scale schedule; the common refiner only executes it. The
+    ``quality_reasons`` field is forwarded verbatim for diagnostics.
 
     The RGB budget gate in :func:`plan_ocr_scales` may further reduce the
-    effective scale list; blocked variants are never created or sent to Paddle.
+    effective scale list; blocked variants are never rendered or sent to OCR.
 
     Returns:
         A 4-tuple of ``(tokens, total_passes, total_batches, per_region_stats)``.
@@ -1545,28 +1868,31 @@ def _recover_selected_regions(
         attempt counts, errors and selected scale/rotation for diagnostics.
     """
     refiner = OcrRegionRefiner(engine)
-    # R66: resolve the scale and variant profile before building requests so
-    # that the declared quality_policy is actually respected.  Baseline must
-    # not silently expand into multi-scale / quality-variant work regardless
-    # of how the caller configured ocr_quality_variants.
+    # Baseline must not silently expand into quality variants. Scale schedules
+    # come from the selected pipeline's local recovery policy.
     _is_baseline_policy = str(quality_policy or "").lower() == "baseline"
-    requests = [
-        RegionRefinementRequest(
+    requests = []
+    target_bindings: dict[str, Any] = {}
+    target_factory = getattr(engine, "make_region_target", None)
+    for region in regions:
+        reasons = tuple(region.quality.reasons)
+        binding = None
+        if callable(target_factory) and not region.ocr_tokens:
+            binding = target_factory(region)
+            target_bindings[region.region_id] = binding
+        requests.append(RegionRefinementRequest(
             bbox=region.bbox,
-            scale_factors=(1.0,) if _is_baseline_policy else (
-                (1.0, 1.5, 2.0) if any(
-                    marker in " ".join(region.quality.reasons).lower()
-                    for marker in ("small", "sparse", "missing", "damaged")
-                ) else (1.0,)
+            scale_factors=_regional_scale_factors(
+                engine, "region", quality_policy=quality_policy,
+                reasons=reasons,
             ),
             quality_variants=False if _is_baseline_policy else quality_variants,
             quality_policy=quality_policy,
             goal=RegionRefinementGoal.TEXT,
             page_rotation=page_rotation,
-            quality_reasons=tuple(region.quality.reasons),
-        )
-        for region in regions
-    ]
+            quality_reasons=reasons,
+            integration_targets=(binding,) if binding is not None else (),
+        ))
     results = refiner.refine_many(
         page_image,
         page_index,
@@ -1579,6 +1905,10 @@ def _recover_selected_regions(
     stats: dict[str, dict[str, Any]] = {}
     for region, result in zip(regions, results):
         region_tokens = list(result.tokens)
+        binding = target_bindings.get(region.region_id)
+        integrate_selected = getattr(engine, "integrate_selected_tokens", None)
+        if binding is not None and callable(integrate_selected):
+            region_tokens = list(integrate_selected(region_tokens, binding))
         region.ocr_tokens = region_tokens
         region.ocr_lines = reconstruct_ocr_lines(
             region_tokens, page_index, page_bbox, page_rotation=page_rotation
@@ -1682,9 +2012,27 @@ def _refine_small_footnote_tokens(
     ]
     refined_count = 0
     output = list(tokens)
-    for line in candidates:
+    token_integrator = NativeOCRIntegrator()
+    for line_index, line in enumerate(candidates, start=1):
         box = line.bbox.expand(max(3.0, line.bbox.height * 0.5)).intersection(page_bbox)
         if box is None or box.area <= 0:
+            continue
+        if isinstance(engine, OCRPageFacade):
+            from structured_pdf_text.ocr.pipeline.contracts import WorkGoal
+
+            indices = tuple(index for index, token in enumerate(output)
+                            if box.x0 <= token.bbox.cx <= box.x1 and box.y0 <= token.bbox.cy <= box.y1)
+            if not indices:
+                continue
+            try:
+                target = engine.make_token_target(
+                    output, box, target_id=f"footnote:p{page_index}:{line_index}", indices=indices, goal=WorkGoal.NOTE,
+                )
+            except ValueError:
+                # Overlap alone cannot authorize deletion of the part of an
+                # existing token that lies outside this optional note crop.
+                continue
+            refined_count += int(engine.refine_footnote(target, base_scale=base_scale, quality_policy=quality_policy))
             continue
         try:
             image = region_renderer(box, base_scale * 2.0)
@@ -1715,11 +2063,6 @@ def _refine_small_footnote_tokens(
         new_score = _ocr_token_score(reread)
         old_chars = len(re.sub(r"\s+", "", old_text))
         new_chars = len(re.sub(r"\s+", "", new_text))
-        # R65: use the shared conservation gate (≥60% char retention) so that
-        # the same rule applies to both footnote refinements and weak-region
-        # recovery. This replaces the previous hard-coded 70% check.
-        if not _refinement_conserves_content(old_tokens, reread):
-            continue
         # A rerender can win on better confidence or recover at least 20% more
         # non-whitespace characters without a confidence drop over 0.10.
         if not (
@@ -1727,10 +2070,23 @@ def _refine_small_footnote_tokens(
             or (new_chars >= old_chars * 1.2 and new_score >= old_score - 0.10)
         ):
             continue
-        for index in reversed(old_indices):
-            output.pop(index)
-        output.extend(replace(token, provenance="footnote_high_scale") for token in reread)
-        refined_count += 1
+        try:
+            output, applied = token_integrator.apply_token_replacement(
+                request_id=f"footnote:p{page_index}:{line_index}",
+                page_index=page_index,
+                target_id=f"page-{page_index}:ocr-tokens",
+                tokens=output,
+                expected_snapshot=ocr_tokens_snapshot(output),
+                box=box,
+                selection_indices=tuple(old_indices),
+                replacement=[
+                    replace(token, provenance="footnote_high_scale")
+                    for token in reread
+                ],
+            )
+        except IntegrationRejected:
+            continue
+        refined_count += int(applied)
     return output, refined_count
 
 
@@ -1740,10 +2096,13 @@ _CRITICAL_LABEL_RE = re.compile(
 )
 
 
+
+
 def _refine_critical_data_tokens(
     *, engine: Any, page_image: Any, page_index: int, page_bbox: BBox,
     tokens: list[OcrToken], lines: list[TextLine], quality_policy: str,
     page_rotation: int = 0, region_renderer: Any = None, base_scale: float = 3.0,
+    page_warnings: list[str] | None = None,
 ) -> tuple[list[OcrToken], int]:
     """Rerun contextual critical fields and select only OCR-produced text."""
     refiner = CriticalDataRefiner()
@@ -1754,6 +2113,9 @@ def _refine_critical_data_tokens(
             contexts.append((line, labels))
     if not contexts:
         return tokens, 0
+
+    # VQ-06: snapshot before refinement for drift detection
+    before_fingerprint = _collect_token_critical_fingerprint(tokens) if page_warnings is not None else None
 
     output = list(tokens)
     refinements = 0
@@ -1774,10 +2136,28 @@ def _refine_critical_data_tokens(
             if vertical_distance <= tolerance and horizontal_distance <= max(160.0, tolerance * 3):
                 nearby_labels.extend(labels)
         data_type = refiner.detect_type_from_context(nearby_labels)
-        if data_type is None or refiner.score_token(token, data_type) >= 0.98:
+        if isinstance(engine, OCRPageFacade):
+            needs_refinement = engine.token_refinement_policy.needs_critical(token, data_type)
+        else:
+            needs_refinement = data_type is not None and refiner.score_token(token, data_type) < .98
+        if not needs_refinement:
             continue
         box = token.bbox.expand(max(2.0, token.bbox.height * 0.35)).intersection(page_bbox)
         if box is None or box.area <= 0:
+            continue
+        if isinstance(engine, OCRPageFacade):
+            from structured_pdf_text.ocr.pipeline.contracts import WorkGoal
+
+            try:
+                target = engine.make_token_target(
+                    output, box, target_id=f"critical:p{page_index}:{index}", indices=(index,), goal=WorkGoal.CRITICAL_DATA,
+                )
+            except ValueError:
+                continue
+            refinements += int(engine.refine_critical(
+                target, base_scale=base_scale, quality_policy=quality_policy,
+                data_type=data_type, page_image=page_image,
+            ))
             continue
         refined_tokens: list[OcrToken] = []
         hypotheses: list[list[OcrToken]] = []
@@ -1804,7 +2184,9 @@ def _refine_critical_data_tokens(
                 page_image, page_index, page_bbox,
                 RegionRefinementRequest(
                     bbox=box,
-                    scale_factors=(1.5, 2.0, 3.0),
+                    scale_factors=_regional_scale_factors(
+                        engine, "critical_data", quality_policy=quality_policy,
+                    ),
                     rotations=(0.0,),
                     quality_variants=quality_policy != "baseline",
                     quality_policy=quality_policy,
@@ -1835,8 +2217,20 @@ def _refine_critical_data_tokens(
             polygon=None,
         )
         if refiner.score_token(candidate, data_type) > refiner.score_token(token, data_type):
+            # VQ-02: block substitutions that alter sign, leading zeros, or
+            # separators even when the format score improves.
+            if not _critical_surface_preserved(token.text, observed_text):
+                continue
             output[index] = candidate
             refinements += 1
+    # VQ-06: emit warning for any critical value lost during this refinement
+    if page_warnings is not None and before_fingerprint is not None:
+        after_fingerprint = _collect_token_critical_fingerprint(output)
+        _emit_conservation_warning(
+            "critical_data_refinement", before_fingerprint, after_fingerprint,
+            page_index, page_warnings,
+        )
+
     return output, refinements
 
 
@@ -1846,6 +2240,27 @@ def _refine_table_cells_ocr(
     base_scale: float = 3.0, page_rotation: int = 0,
 ) -> int:
     """Target weak cells using both detector and direct-recognition paths."""
+    if isinstance(engine, OCRPageFacade):
+        refinements = 0
+        threshold = engine.cell_recovery_policy.minimum_existing_confidence
+        for table in tables:
+            header_rows = table.header_rows if table.header_rows is not None else (
+                (min((cell.row for cell in table.cells), default=0),) if table.cells else ()
+            )
+            for cell in table.cells:
+                if cell.bbox is None or (cell.text.strip() and cell.confidence >= threshold):
+                    continue
+                header_text = next((
+                    item.text for item in table.cells
+                    if item.col == cell.col and item.row in header_rows and item.text.strip()
+                ), "")
+                refinements += int(engine.refine_cell(
+                    table_id=table.table_id, page_index=page_index, cell=cell,
+                    quality_policy=quality_policy, base_scale=base_scale,
+                    header_text=header_text,
+                ))
+        return refinements
+
     import numpy as np
     from PIL import Image
     from .tables.cell_ocr import crop_cell_image
@@ -1853,6 +2268,7 @@ def _refine_table_cells_ocr(
     from structured_pdf_text.ocr.image_views import canonicalize_page_image
 
     refiner = CriticalDataRefiner()
+    integrator = NativeOCRIntegrator(join_table_tokens)
     page_array = np.asarray(page_image)
     capabilities = getattr(engine, "capabilities", None)
     direct_supported = bool(getattr(capabilities, "direct_recognition", False))
@@ -1863,6 +2279,7 @@ def _refine_table_cells_ocr(
         for cell in table.cells:
             if cell.bbox is None or (cell.text.strip() and cell.confidence >= 0.70):
                 continue
+            cell_snapshot = cell_evidence_snapshot(cell)
             crop = crop_cell_image(
                 page_array, cell.bbox, page_bbox, pad_px=3,
                 page_rotation=page_rotation,
@@ -1936,160 +2353,50 @@ def _refine_table_cells_ocr(
             text = candidate_texts[best_index]
             if not text:
                 continue
+
+            # VQ-03: for cells that appear empty, require stronger geometric
+            # and confidence evidence before inserting text.  This prevents
+            # column-border artefacts (e.g. a detected "1") from filling
+            # legitimately empty cells.
+            if not cell.text.strip():
+                avg_conf = sum(t.confidence or 0.0 for t in chosen) / len(chosen)
+                if avg_conf < 0.75:
+                    continue
+                if len(text.strip()) < 2:
+                    continue
+                # OCR tokens must overlap the cell interior, not just a border.
+                tokens_inside = [
+                    t for t in chosen
+                    if not t.text.isspace()
+                    and t.bbox.overlap_ratio(cell.bbox) >= 0.30
+                ]
+                if not tokens_inside:
+                    continue
+
             old_score = refiner.score_token(
                 replace(chosen[0], text=cell.text), data_type
             ) if data_type and cell.text.strip() else 0.0
             new_score = refiner.score_token(replace(chosen[0], text=text), data_type) if data_type else 1.0
             if cell.text.strip() and new_score < old_score:
                 continue
-            cell.tokens = [
-                TextToken(
-                    text=token.text,
-                    bbox=token.bbox,
-                    sources=[EvidenceRef(SourceKind.OCR_REGION, page_index, f"table-cell:{table.table_id}:{cell.row}:{cell.col}")],
-                    confidence=max(0.0, min(1.0, token.confidence or 0.0)),
-                    normalized_text=token.text,
-                    provenance="table_cell_ocr",
-                    rotation=token.rotation,
+
+            try:
+                applied = integrator.apply_cell_replacement(
+                    request_id=f"cell-ocr:p{page_index}:{table.table_id}:{cell.row}:{cell.col}",
+                    page_index=page_index,
+                    table_id=table.table_id,
+                    cell=cell,
+                    expected_snapshot=cell_snapshot,
+                    evidence=tuple(chosen),
+                    proposed_text=text,
                 )
-                for token in chosen
-            ]
-            cell.text = join_table_tokens(cell.tokens)
-            cell.confidence = max((token.confidence for token in chosen if token.confidence is not None), default=cell.confidence)
-            refinements += 1
+            except IntegrationRejected:
+                continue
+            refinements += int(applied)
     return refinements
 
 
 # ---------------------------------------------------------------------------
-# B2/R67 — semantic conservation helpers
-# ---------------------------------------------------------------------------
-
-# Strict patterns for structural critical data. Monetary and percentage values
-# use dedicated typed patterns below so each kind has a single source of truth.
-_STRUCTURAL_CRITICAL_PATTERNS = (
-    ("process", re.compile(r"\b\d{7}-\d{2}\.\d{4}\.\d{1}\.\d{2}\.\d{4}\b")),
-    ("cnpj", re.compile(r"\b\d{2}[.\s]?\d{3}[.\s]?\d{3}[/\s]?\d{4}[-\s]?\d{2}\b")),
-    ("cpf", re.compile(r"\b\d{3}[.\s]?\d{3}[.\s]?\d{3}[-\s]?\d{2}\b")),
-    ("date", re.compile(r"\b\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}\b")),
-)
-
-
-def _similarity_key(text: str) -> str:
-    """Collapse text to a whitespace-free key for SequenceMatcher comparison.
-
-    Removing all whitespace before comparison prevents spacing differences
-    (e.g. "A B C" vs "ABC") from artificially lowering similarity scores,
-    while keeping character-level differences (e.g. "G" vs "6") detectable.
-    """
-    text = unicodedata.normalize("NFKC", text).casefold()
-    return re.sub(r"\s", "", text)
-
-
-def _extract_structural_critical_values(text: str) -> Counter[str]:
-    """Extract typed identifiers and dates, retaining repeated occurrences."""
-    values: Counter[str] = Counter()
-    occupied: list[tuple[int, int]] = []
-    for kind, pattern in _STRUCTURAL_CRITICAL_PATTERNS:
-        for match in pattern.finditer(text):
-            span = match.span()
-            if any(span[0] < end and start < span[1] for start, end in occupied):
-                continue
-            normalized = re.sub(r"[\s.,/\-]", "", match.group())
-            if normalized:
-                values[f"{kind}:{normalized}"] += 1
-                occupied.append(span)
-    return values
-
-
-_SIGNED_MONEY_PATTERN = re.compile(
-    r"(?<![\w\d])r\$\s*([+-]?)\s*((?:\d{1,3}(?:\.\d{3})*)|\d+),(\d{2})(?!\d)",
-    re.IGNORECASE,
-)
-
-_SIGNED_PERCENTAGE_PATTERN = re.compile(
-    r"(?<![\w\d.,])([+-]?)\s*(\d{1,3})(?:([,.])(\d{1,3}))?\s*%(?!\w)"
-)
-
-def _extract_signed_numeric_critical_values(text: str) -> Counter[str]:
-    """Extract canonical sign-sensitive monetary and percentage values.
-
-    Missing sign and explicit '+' are both normalized as positive.
-    The negative sign is preserved because changing it changes the
-    semantic value of financial and percentage data. Decimal normalization
-    preserves decimal position and repeated occurrences.
-    """
-    values: Counter[str] = Counter()
-
-    for match in _SIGNED_MONEY_PATTERN.finditer(text):
-        sign = "-" if match.group(1) == "-" else "+"
-        integer = match.group(2).replace(".", "")
-        amount = Decimal(f"{integer}.{match.group(3)}")
-        values[f"money:{sign}:{format(amount, '.2f')}"] += 1
-
-    for match in _SIGNED_PERCENTAGE_PATTERN.finditer(text):
-        sign = "-" if match.group(1) == "-" else "+"
-        integer = match.group(2)
-        fraction = match.group(4)
-        number = Decimal(f"{integer}.{fraction}" if fraction else integer)
-        values[f"percentage:{sign}:{format(number.normalize(), 'f')}"] += 1
-
-    return values
-
-
-def _refinement_conserves_content(
-    old_tokens: list[OcrToken],
-    new_tokens: list[OcrToken],
-    *,
-    min_coverage: float = 0.60,
-    min_similarity: float = 0.60,
-) -> bool:
-    """Return True when new_tokens retains sufficient content from old_tokens.
-
-    Three independent checks must all pass (B2/R67):
-
-    1. Character coverage — new must have >= (min_coverage) of old's
-       non-whitespace characters.  Trivially short old content (<= 4 chars)
-       is always accepted.
-
-    2. Text similarity — even same-length but completely unrelated text is
-       rejected; SequenceMatcher ratio must be >= min_similarity.  Skipped
-       when old has fewer than 15 non-whitespace characters, because character-
-       level ratios are too noisy on short texts (e.g. single-word OCR corrections
-       may replace one 5-char word with an entirely different 5-char word).
-       Whitespace is stripped before comparison so spacing never lowers the score.
-
-    3. Critical data preservation — if old contains a well-formed CPF, CNPJ,
-       monetary value, date, percentage, or process number, every typed value
-       and its occurrence count must remain in new, even when similarity is high.
-    """
-    old_text = " ".join(t.text.strip() for t in old_tokens if t.text.strip())
-    new_text = " ".join(t.text.strip() for t in new_tokens if t.text.strip())
-    old_chars = len(re.sub(r"\s+", "", old_text))
-    new_chars = len(re.sub(r"\s+", "", new_text))
-    # Check 0: critical data must not disappear or be substituted (before short-text bypass)
-    old_critical = _extract_structural_critical_values(old_text)
-    if old_critical:
-        new_critical = _extract_structural_critical_values(new_text)
-        if old_critical - new_critical:
-            return False
-    old_signed_critical = _extract_signed_numeric_critical_values(old_text)
-    if old_signed_critical:
-        new_signed_critical = _extract_signed_numeric_critical_values(new_text)
-        if old_signed_critical - new_signed_critical:
-            return False
-    if old_chars <= 4:
-        return True
-    # Check 1: character coverage
-    if new_chars < old_chars * min_coverage:
-        return False
-    # Check 2: text similarity (same-length unrelated replacement).
-    # Only meaningful when old is long enough for the ratio to be stable.
-    if old_chars >= 15:
-        old_key = _similarity_key(old_text)
-        new_key = _similarity_key(new_text)
-        if SequenceMatcher(None, old_key, new_key).ratio() < min_similarity:
-            return False
-    return True
 
 
 def _recover_weak_ocr_regions(
@@ -2155,6 +2462,11 @@ def _recover_weak_ocr_regions(
 
     refiner = OcrRegionRefiner(engine)
     refined_tokens = list(tokens)
+    token_integrator = NativeOCRIntegrator()
+    from structured_pdf_text.ocr.pipeline.policies import LEGACY_TOKEN_REFINEMENT_POLICY
+
+    acceptance_policy = (engine.token_refinement_policy if isinstance(engine, OCRPageFacade)
+                         else LEGACY_TOKEN_REFINEMENT_POLICY)
     passes = 0
     batches = 0
     stats: dict[str, dict[str, Any]] = {}
@@ -2163,7 +2475,26 @@ def _recover_weak_ocr_regions(
         if box is None or box.area <= 0:
             continue
         area_ratio = box.area / max(page_bbox.area, 1.0)
-        scales = (1.5, 2.0, 3.0) if area_ratio <= 0.12 else (1.5, 2.0)
+        scales = _regional_scale_factors(
+            engine, "weak_line", quality_policy=quality_policy,
+            area_ratio=area_ratio,
+        )
+        target = None
+        if isinstance(engine, OCRPageFacade):
+            indices = tuple(position for position, token in enumerate(refined_tokens) if _line_in_box(token, box))
+            if not indices:
+                continue
+            try:
+                target = engine.make_token_target(
+                    refined_tokens, box, target_id=f"weak-region:p{page_index}:{index}", indices=indices,
+                )
+            except ValueError:
+                stats[f"weak-region-{index}"] = {
+                    "bbox": box, "line_count": len(group), "accepted": False,
+                    "reason": "existing_evidence_extends_outside_authorized_crop",
+                    "attempts": 0, "ocr_passes": 0, "ocr_batches": 0,
+                }
+                continue
         request = RegionRefinementRequest(
             bbox=box,
             scale_factors=scales,
@@ -2172,26 +2503,44 @@ def _recover_weak_ocr_regions(
             quality_policy=quality_policy,
             goal=RegionRefinementGoal.TEXT,
             page_rotation=page_rotation,
+            integration_targets=(target,) if target is not None else (),
         )
-        result = refiner.refine(page_image, page_index, page_bbox, request)
+        try:
+            result = refiner.refine(page_image, page_index, page_bbox, request)
+        except BaseException:
+            if target is not None:
+                engine.discard_selected_tokens(target)
+            raise
         passes += result.ocr_passes
         batches += result.ocr_batches
         old_tokens = [token for token in refined_tokens if _line_in_box(token, box)]
         new_tokens = list(result.tokens)
-        old_quality = assess_ocr_quality(old_tokens, thresholds=thresholds)
-        new_quality = assess_ocr_quality(new_tokens, thresholds=thresholds)
-        accepted = bool(new_tokens) and (
-            not old_tokens
-            or new_quality.score >= old_quality.score + 0.03
-            or (new_quality.sufficient and not old_quality.sufficient)
-        )
+        accepted, old_quality, new_quality = acceptance_policy.accept_weak_line(old_tokens, new_tokens, thresholds)
         # R67: quality score alone cannot justify discarding most of the prior
         # content. A short result with high confidence must still retain at
         # least 60% of the previous non-whitespace character count.
-        if accepted and old_tokens:
-            accepted = _refinement_conserves_content(old_tokens, new_tokens)
-        if accepted:
-            refined_tokens = _replace_tokens_in_box(refined_tokens, box, new_tokens)
+        if target is not None:
+            try:
+                if accepted:
+                    accepted = bool(engine.integrate_selected_tokens(new_tokens, target))
+            except IntegrationRejected:
+                accepted = False
+            finally:
+                engine.discard_selected_tokens(target)
+        elif accepted:
+            try:
+                refined_tokens, applied = token_integrator.apply_token_replacement(
+                    request_id=f"weak-region:p{page_index}:{index}",
+                    page_index=page_index,
+                    target_id=f"page-{page_index}:ocr-tokens",
+                    tokens=refined_tokens,
+                    expected_snapshot=ocr_tokens_snapshot(refined_tokens),
+                    box=box,
+                    replacement=new_tokens,
+                )
+                accepted = applied
+            except IntegrationRejected:
+                accepted = False
         stats[f"weak-region-{index}"] = {
             "bbox": box,
             "line_count": len(group),
@@ -2328,6 +2677,9 @@ def _should_use_page_ocr_as_primary(
     1. Forced OCR mode (user explicitly chose OCR as source) — always True.
     2. No native lines at all — OCR must be primary.
     3. Native is negligible (<20 non-WS chars) — OCR can take over.
+    4. VQ-08: Native chars ≥ 20 but all text appears to be invalid/garbled
+       (high ratio of replacement characters U+FFFD or non-printable chars)
+       — treat as effectively empty so OCR can take over.
 
     In all other cases native is considered "strong" and stays primary.
     """
@@ -2340,9 +2692,21 @@ def _should_use_page_ocr_as_primary(
     native_chars = sum(
         len(re.sub(r"\s+", "", line.text)) for line in native_lines
     )
-    if native_chars >= 20:
-        return False
-    return True
+    if native_chars < 20:
+        return True
+    # VQ-08: Count is not enough — check for garbled/invalid native text.
+    # If the native layer consists mostly of replacement characters or
+    # private-use codepoints, it is effectively absent.
+    all_native_text = "".join(line.text for line in native_lines)
+    total_visible = len(all_native_text.replace(" ", "").replace("\n", ""))
+    if total_visible > 0:
+        garbled = sum(
+            1 for ch in all_native_text
+            if ch == "�" or (ord(ch) < 32 and ch not in "\t\n\r") or 0xe000 <= ord(ch) <= 0xf8ff
+        )
+        if garbled / total_visible >= 0.40:
+            return True
+    return False
 
 
 def _is_raster_primary_candidate(complexity: Any) -> bool:
@@ -2401,7 +2765,6 @@ def _append_hybrid_ocr_regions(
 ) -> None:
     """Attach unmatched OCR to tables/remaining body without duplicating regions."""
     remaining = list(unmatched_lines)
-    table_boxes: list[BBox] = []
     for table in tables:
         if table.method != TableMethod.VISUAL_MODEL or not table.page_fragments:
             continue
@@ -2409,12 +2772,20 @@ def _append_hybrid_ocr_regions(
         if not boxes:
             continue
         table_bbox = BBox.union_all(boxes)
-        table_boxes.append(table_bbox)
         table_lines = [line for line in remaining if _line_in_box(line, table_bbox)]
         table_tokens = [token for token in unmatched_tokens if _line_in_box(token, table_bbox)]
         override = (table_ocr_overrides or {}).get(table.table_id)
         if override is not None:
             table_lines, table_tokens = override
+        # The axis-aligned box of a skewed grid also covers text just above
+        # or below it; a line none of whose glyphs lies in a cell stays prose.
+        outside = [line for line in table_lines if not _line_in_table_cells(line, table)]
+        if outside:
+            table_lines = [line for line in table_lines if _line_in_table_cells(line, table)]
+            outside_ids = {id(line) for line in outside}
+            remaining = [line for line in remaining if id(line) not in outside_ids] + outside
+            table_tokens = [token for token in table_tokens
+                            if _point_in_cells(table, token.bbox.cx, token.bbox.cy)]
         if not table_lines:
             continue
         table_lines = _rebuild_table_ocr_lines(table, table_lines, page_index)
@@ -2424,14 +2795,22 @@ def _append_hybrid_ocr_regions(
         table_region.layout_confidence = table.confidence
         table_region.ocr_tokens = table_tokens
         regions.append(table_region)
-        remaining = [line for line in remaining if not _line_in_box(line, table_bbox)]
+        remaining = [line for line in remaining
+                     if not (_line_in_box(line, table_bbox) and _line_in_table_cells(line, table))]
 
-    figure_boxes: list[BBox] = []
+    # OCR from a region already classified as a figure must never fall through
+    # into the page's body-text supplement. A figure refinement can be rejected
+    # by the conservation gate, while its initial region OCR remains useful as
+    # diagnostic evidence on the figure itself.
+    figure_boxes: list[BBox] = [
+        region.bbox for region in regions if region.kind == RegionKind.FIGURE
+    ]
     for index, (figure_bbox, figure_lines, figure_tokens) in enumerate(
         figure_ocr_bindings or (),
         start=1,
     ):
-        figure_boxes.append(figure_bbox)
+        if not any(existing.iou(figure_bbox) >= 0.25 for existing in figure_boxes):
+            figure_boxes.append(figure_bbox)
         existing = _best_figure_region(regions, figure_bbox)
         if existing is None:
             existing = full_page_text_region(page_index, figure_bbox, [], complexity)
@@ -2443,10 +2822,13 @@ def _append_hybrid_ocr_regions(
         existing.ocr_tokens = list(figure_tokens)
         remaining = [line for line in remaining if not _line_in_box(line, figure_bbox)]
 
+    visual_tables = [table for table in tables
+                     if table.method == TableMethod.VISUAL_MODEL and table.page_fragments]
     remaining = [
         line
         for line in remaining
-        if not any(_line_in_box(line, box) for box in table_boxes + figure_boxes)
+        if not any(_line_in_box(line, box) for box in figure_boxes)
+        and not any(_line_in_table_cells(line, table) for table in visual_tables)
     ]
     if remaining:
         supplemental = full_page_text_region(page_index, page_bbox, [], complexity)
@@ -2455,38 +2837,12 @@ def _append_hybrid_ocr_regions(
         supplemental.ocr_tokens = [
             token
             for token in unmatched_tokens
-            if not any(_line_in_box(token, box) for box in table_boxes + figure_boxes)
+            if not any(_line_in_box(token, box) for box in figure_boxes)
+            and not any(_point_in_cells(table, token.bbox.cx, token.bbox.cy) for table in visual_tables)
         ]
         regions.append(supplemental)
 
 
-def _best_figure_region(
-    regions: list[LayoutRegion],
-    figure_bbox: BBox,
-) -> LayoutRegion | None:
-    candidates = [
-        region
-        for region in regions
-        if region.kind == RegionKind.FIGURE and region.bbox.iou(figure_bbox) >= 0.25
-    ]
-    return max(
-        candidates,
-        key=lambda region: region.bbox.iou(figure_bbox),
-        default=None,
-    )
-
-
-def _bind_figure_ocr_to_regions(
-    regions: list[LayoutRegion],
-    figure_bbox: BBox,
-    figure_lines: list[TextLine],
-    figure_tokens: list[OcrToken],
-) -> None:
-    region = _best_figure_region(regions, figure_bbox)
-    if region is None:
-        return
-    region.ocr_lines = list(figure_lines)
-    region.ocr_tokens = list(figure_tokens)
 
 
 def _image_union_coverage(image_bbox: BBox, regions: list[LayoutRegion]) -> float:
@@ -2551,19 +2907,29 @@ def _validate_detected_tables(
     validation_facts: list[dict[str, Any]] = []
     construction_facts: list[dict[str, Any]] = []
     provenance_facts: list[dict[str, Any]] = []
-    for table in tables:
+    for original in tables:
         source_lines = _source_lines_for_table(
-            table,
+            original,
             regions,
             extra_lines,
             table_ocr_overrides,
         )
         direction = _table_writing_direction(source_lines)
+        # An OCR table may have lost a divider in the scan; the repaired grid
+        # is kept only when it passes the same validation.
+        table = repair_missing_dividers(original)
         validation = validate_table_geometry(
             table,
             writing_direction=direction,
             source_lines=source_lines,
         )
+        if table is not original and not validation.valid:
+            table = original
+            validation = validate_table_geometry(
+                table,
+                writing_direction=direction,
+                source_lines=source_lines,
+            )
         construction = build_table_construction_diagnostics(
             table,
             source_lines=source_lines,
@@ -2586,77 +2952,15 @@ def _validate_detected_tables(
     return valid_tables, validation_facts, construction_facts, provenance_facts
 
 
+
 def _merge_ocr_region_tokens_into_table_cells(
-    *,
-    tables: list[Any],
-    regions: list[LayoutRegion],
-    page_index: int,
+    *, tables: list[Any], regions: list[LayoutRegion], page_index: int,
 ) -> set[int]:
-    """Attach OCR from an image wholly inside a native table cell.
-
-    Native grid detection owns the cell geometry, while regional OCR owns the
-    pixels of an embedded image.  When the image bbox is substantially inside
-    one cell, both evidences belong to that cell.  OCR outside a cell, and all
-    visual-table refinements, remain on their existing paths.
-    """
-    consumed: set[int] = set()
-    for table in tables:
-        if table.method == TableMethod.VISUAL_MODEL:
-            continue
-        cells = [cell for cell in table.cells if cell.bbox is not None]
-        if not cells:
-            continue
-        for region in regions:
-            if not region.ocr_tokens or region.kind == RegionKind.TABLE:
-                continue
-            matching_cells = [
-                cell
-                for cell in cells
-                if region.bbox.overlap_ratio(cell.bbox) >= 0.80
-                and cell.bbox.overlap_ratio(region.bbox) >= 0.75
-            ]
-            if not matching_cells:
-                continue
-            for token in region.ocr_tokens:
-                cell = next(
-                    (
-                        candidate
-                        for candidate in matching_cells
-                        if candidate.bbox.x0 <= token.bbox.cx <= candidate.bbox.x1
-                        and candidate.bbox.y0 <= token.bbox.cy <= candidate.bbox.y1
-                    ),
-                    None,
-                )
-                if cell is None:
-                    continue
-                if any(
-                    existing.text == token.text
-                    and existing.bbox.iou(token.bbox) >= 0.80
-                    for existing in cell.tokens
-                ):
-                    consumed.add(id(token))
-                    continue
-                cell.tokens.append(
-                    TextToken(
-                        text=token.text,
-                        bbox=token.bbox,
-                        sources=[
-                            EvidenceRef(
-                                token.source,
-                                page_index,
-                                f"ocr-table:{table.table_id}:{cell.row}:{cell.col}",
-                            )
-                        ],
-                        confidence=max(0.0, min(1.0, token.confidence or 0.0)),
-                        normalized_text=token.text,
-                        provenance=token.provenance or "table_cell_ocr",
-                        rotation=token.rotation,
-                    )
-                )
-                cell.text = join_table_tokens(cell.tokens)
-                consumed.add(id(token))
-    return consumed
-
+    """Compatibility adapter to the shared core-owned cell integrator."""
+    return _merge_regions_into_table_cells(
+        tables=tables, regions=regions, page_index=page_index,
+        join_tokens=join_table_tokens,
+    )
 
 def _table_prefix_diagnostics(regions: list[LayoutRegion]) -> dict[str, Any]:
     assessments = [
@@ -2724,122 +3028,28 @@ def _table_writing_direction(lines: list[TextLine]) -> WritingDirection:
     return WritingDirection.LEFT_TO_RIGHT
 
 
+def _point_in_cells(table: Any, x: float, y: float) -> bool:
+    from .tables.cell_geometry import contains_point
+
+    return any(
+        contains_point(cell, x, y) if getattr(cell, "polygon", None) is not None
+        else (cell.bbox is not None and cell.bbox.x0 <= x <= cell.bbox.x1 and cell.bbox.y0 <= y <= cell.bbox.y1)
+        for cell in table.cells
+    )
+
+
+def _line_in_table_cells(line: Any, table: Any) -> bool:
+    """Most of the line's visible glyph centers fall inside the table's cells."""
+    tokens = [token for token in getattr(line, "tokens", ()) if token.text.strip()]
+    if not tokens:
+        return False
+    inside = sum(_point_in_cells(table, token.bbox.cx, token.bbox.cy) for token in tokens)
+    return inside >= 0.5 * len(tokens)
+
+
 def _line_in_box(value: Any, box: BBox) -> bool:
     bbox = value.bbox
     return bbox.overlap_ratio(box) >= 0.25 or box.overlap_ratio(bbox) >= 0.25
-
-
-def _rebuild_table_ocr_lines(table: Any, lines: list[TextLine], page_index: int) -> list[TextLine]:
-    """Serialize OCR text by detected table row/column instead of OCR line order.
-
-    OCR line reconstruction is intentionally page-oriented. On dense raster
-    tables it can interleave neighboring rows or split a row into fragments.
-    Once a visual grid has assigned tokens to cells, the cell coordinates are
-    the stronger ordering signal. Only unmatched OCR tokens are used here so
-    the hybrid path does not duplicate authoritative native text.
-    """
-    if not getattr(table, "cells", None):
-        return lines
-    source_tokens = [token for line in lines for token in line.tokens]
-    if not source_tokens:
-        return lines
-    # token.rotation is provenance metadata, not a command to mutate the table
-    # structure.  By the time tokens reach this function their bbox coordinates
-    # are already in canonical page space (box_transform was applied in
-    # paddle._tokens_from_result).  Applying any metadata-based axis reversal on
-    # top of already-canonical bboxes would produce a double-rotation.  Source geometry
-    # validated by _validate_detected_tables is the sole authority for cell order.
-    cell_tokens: dict[tuple[int, int], list[TextToken]] = {}
-    for cell in table.cells:
-        if cell.bbox is None:
-            continue
-        selected = [
-            token
-            for token in source_tokens
-            if cell.bbox.x0 <= token.bbox.cx <= cell.bbox.x1
-            and cell.bbox.y0 <= token.bbox.cy <= cell.bbox.y1
-        ]
-        while selected and selected[0].text.isspace():
-            selected.pop(0)
-        while selected and selected[-1].text.isspace():
-            selected.pop()
-        if selected:
-            cell.text = join_table_tokens(selected)
-            cell_tokens[(cell.row, cell.col)] = selected
-
-    if not cell_tokens:
-        return lines
-    rebuilt: list[TextLine] = []
-    for row in range(max(0, int(table.row_count))):
-        row_tokens: list[TextToken] = []
-        occupied_cells = [
-            cell
-            for cell in table.cells
-            if cell.row == row and (cell.row, cell.col) in cell_tokens
-        ]
-        for cell_index, cell in enumerate(sorted(occupied_cells, key=lambda item: item.col)):
-            if cell_index and row_tokens:
-                previous = row_tokens[-1]
-                current = cell_tokens[(cell.row, cell.col)][0]
-                row_tokens.append(
-                    TextToken(
-                        text=" ",
-                        bbox=(
-                            BBox(previous.bbox.x1, cell.bbox.y0, current.bbox.x0, cell.bbox.y1)
-                            if previous.bbox.x1 <= current.bbox.x0
-                            else BBox(previous.bbox.x1, cell.bbox.y0, previous.bbox.x1, cell.bbox.y1)
-                        ),
-                        sources=[
-                            EvidenceRef(
-                                SourceKind.TABLE_MODEL,
-                                page_index,
-                                f"table-gap:{table.table_id}:{cell.row}:{cell.col}",
-                            )
-                        ],
-                        confidence=0.55,
-                        normalized_text=" ",
-                        flags=set(),
-                    )
-                )
-            row_tokens.extend(cell_tokens[(cell.row, cell.col)])
-        if not row_tokens:
-            continue
-        row_tokens = _merge_short_table_fragments(row_tokens)
-        row_bbox = BBox.union_all([token.bbox for token in row_tokens])
-        rebuilt.append(
-            TextLine(
-                tokens=row_tokens,
-                bbox=row_bbox,
-                baseline=Baseline(y=row_bbox.y1),
-                direction=WritingDirection.LEFT_TO_RIGHT,
-                native_order_min=row,
-                native_order_max=row,
-            )
-        )
-    return rebuilt or lines
-
-
-def _merge_short_table_fragments(tokens: list[TextToken]) -> list[TextToken]:
-    """Remove spaces caused by splitting one alphanumeric word into boxes."""
-    compacted: list[TextToken] = []
-    for index, token in enumerate(tokens):
-        if token.text.isspace():
-            previous = next((item for item in reversed(compacted) if not item.text.isspace()), None)
-            following = next(
-                (item for item in tokens[index + 1 :] if not item.text.isspace()),
-                None,
-            )
-            if (
-                previous is not None
-                and following is not None
-                and len(previous.text.strip()) >= 4
-                and len(following.text.strip()) <= 3
-                and previous.text.strip()[-1].isalnum()
-                and following.text.strip()[0].isalnum()
-            ):
-                continue
-        compacted.append(token)
-    return compacted
 
 
 def _refine_visual_table_ocr(
@@ -2864,40 +3074,137 @@ def _refine_visual_table_ocr(
     if not boxes:
         return None
     table_bbox = BBox.union_all(boxes)
-    result = OcrRegionRefiner(engine).refine(
-        page_image,
-        page_index,
-        page.bbox,
-        RegionRefinementRequest(
-            bbox=table_bbox,
-            quality_variants=True,
-            quality_policy=quality_policy,
-            goal=RegionRefinementGoal.TEXT,
-            page_rotation=page_rotation,
-        ),
-    )
+    target = None
+    if isinstance(engine, OCRPageFacade):
+        try:
+            target = engine.make_visual_table_target(table, table_bbox, native_lines=native_lines)
+        except ValueError:
+            return None
+    try:
+        result = OcrRegionRefiner(engine).refine(
+            page_image,
+            page_index,
+            page.bbox,
+            RegionRefinementRequest(
+                bbox=table_bbox,
+                quality_variants=True,
+                quality_policy=quality_policy,
+                goal=RegionRefinementGoal.TEXT,
+                page_rotation=page_rotation,
+                integration_targets=(target,) if target is not None else (),
+            ),
+        )
+    except BaseException:
+        if target is not None:
+            engine.discard_selected_tokens(target)
+        raise
+    if target is not None:
+        try:
+            if not result.tokens:
+                return None
+            refined_table = detect_visual_table_in_region(
+                page=page, image=page_image, region=table_bbox, table_id=table.table_id,
+                tokens=list(result.tokens),
+            )
+            candidate = _preserve_visual_grid(table, refined_table)
+            if candidate is table:
+                candidate = _project_reading_onto_grid(table, result.tokens)
+            prepared = engine.token_refinement_policy.prepare_visual_table(table, candidate)
+            if not engine.token_refinement_policy.accept_visual_table(table, prepared):
+                return None
+            target.stage_candidate(prepared, preserve_cell_evidence=prepared is not candidate)
+            engine.integrate_selected_tokens(result.tokens, target)
+            return table, target.ocr_lines, target.ocr_tokens, result.ocr_passes, result.ocr_batches
+        except IntegrationRejected:
+            return None
+        finally:
+            engine.discard_selected_tokens(target)
     refined_tokens = [
         replace(token, provenance="visual_table_refinement")
         for token in result.tokens
     ]
     if not refined_tokens:
         return None
-    refined_table = detect_visual_table(
+    refined_table = detect_visual_table_in_region(
         page=page,
         image=page_image,
+        region=table_bbox,
         table_id=table.table_id,
         tokens=refined_tokens,
-        page_rotation=page_rotation,
     )
-    if refined_table is None:
-        # Keep the original grid and only replace its cell text through the
-        # refined token stream in the hybrid region.
-        refined_table = table
+    refined_table = _preserve_visual_grid(table, refined_table)
     refined_fusion = fuse_native_and_ocr(native_lines, refined_tokens)
     unmatched = list(refined_fusion.unmatched_ocr_tokens)
     lines = reconstruct_ocr_lines(unmatched, page_index, page.bbox, page_rotation=page_rotation)
     lines = _rebuild_table_ocr_lines(refined_table, lines, page_index)
     return refined_table, lines, unmatched, result.ocr_passes, result.ocr_batches
+
+
+def _table_structure_tokens(ocr_lines, regions, page_index, page_bbox, page_rotation=0):
+    """Collect already integrated OCR, including recovery local to a figure.
+
+    Regional OCR does not necessarily populate the page-wide ``ocr_lines``.
+    Structure discovery must see that accepted evidence without scheduling a
+    new pass or reading an embedded image behind the composed page.
+    """
+    lines = list(ocr_lines)
+    for region in regions:
+        # Lines may predate critical-data refinement. The final accepted token
+        # view is authoritative, including an empty view after rejection.
+        lines.extend(reconstruct_ocr_lines(
+            region.ocr_tokens, page_index, page_bbox, page_rotation=page_rotation,
+        ))
+    tokens = []
+    seen = set()
+    by_text = {}
+    for line in lines:
+        for token in line.tokens:
+            key = token.evidence_id or (token.text, token.bbox)
+            if key in seen:
+                continue
+            seen.add(key)
+            # The same accepted observation can also be represented by its
+            # regional line. Keep distinct text/locations, including conflicts.
+            if any(box.iou(token.bbox) >= .9 for box in by_text.get(token.text, ())):
+                continue
+            tokens.append(token)
+            by_text.setdefault(token.text, []).append(token.bbox)
+    return tokens
+
+
+def _preserve_visual_grid(original, candidate):
+    """Text-only refinement cannot discard already observed separators.
+
+    The same structure raster is sampled in a tighter crop; rounding or crop
+    thresholds can make a thin rule disappear there. Keep the finer observed
+    grid and let the core reassign fresh OCR evidence to its existing cells.
+    """
+    if (candidate is None or candidate.row_count < original.row_count
+            or candidate.column_count < original.column_count
+            or len(candidate.cells) < len(original.cells)):
+        return original
+    return candidate
+
+
+def _project_reading_onto_grid(table, tokens):
+    """The kept grid with each cell holding the reread tokens it contains.
+
+    The core reassigns the reread evidence to the kept grid; projecting it
+    first lets the engine policy compare each cell's two readings before
+    staging. Unchanged cells stage exactly as before.
+    """
+    from copy import deepcopy
+    from .tables.cell_geometry import contains_point
+
+    projected = deepcopy(table)
+    for cell in projected.cells:
+        if cell.bbox is None:
+            continue
+        cell.tokens = [token for token in tokens if contains_point(cell, token.bbox.cx, token.bbox.cy)]
+        cell.text = join_table_tokens(cell.tokens)
+        cell.confidence = (sum(token.confidence or 0. for token in cell.tokens) / len(cell.tokens)
+                           if cell.tokens else cell.confidence)
+    return projected
 
 
 def _refine_figure_ocr(
@@ -2910,6 +3217,8 @@ def _refine_figure_ocr(
     page_rotation: int = 0,
     warnings: list[str] | None = None,
     images: list[Any] | None = None,
+    integration_tokens: list[OcrToken] | None = None,
+    integration_regions: list[LayoutRegion] | None = None,
 ) -> list[
     tuple[
         BBox,
@@ -2951,6 +3260,8 @@ def _refine_figure_ocr(
     ] = []
     refiner = OcrRegionRefiner(engine)
     images_to_process = images if images is not None else page.objects.images
+    if isinstance(engine, OCRPageFacade) and (integration_tokens is None or integration_regions is None):
+        raise ValueError("Production figure refinement requires the core page token stream and region bindings")
     for image in images_to_process:
         figure_bbox = image.bbox
         if figure_bbox is None or figure_bbox.height <= 0 or figure_bbox.width <= 0:
@@ -2977,7 +3288,14 @@ def _refine_figure_ocr(
         else:
             # Check whether the figure has any area within the rendered page.
             # _subfigure_boxes returns [] when the crop is None (no overlap).
-            ocr_boxes = _subfigure_boxes(page_image, page.bbox, figure_bbox, page_rotation)
+            if isinstance(engine, OCRPageFacade):
+                visible_figure = figure_bbox.intersection(page.bbox)
+                ocr_boxes = [] if visible_figure is None else _subfigure_boxes(
+                    page_image, page.bbox, visible_figure, page_rotation,
+                    policy=engine.figure_segmentation_policy,
+                )
+            else:
+                ocr_boxes = _subfigure_boxes(page_image, page.bbox, figure_bbox, page_rotation)
             if not ocr_boxes:
                 if warnings is not None:
                     warnings.append(
@@ -2989,25 +3307,48 @@ def _refine_figure_ocr(
                         f",{page.bbox.x1:.1f},{page.bbox.y1:.1f})"
                     )
             for ocr_box in ocr_boxes:
-                result = refiner.refine(
-                    page_image,
-                    page_index,
-                    page.bbox,
-                    RegionRefinementRequest(
-                        bbox=ocr_box,
-                        quality_variants=str(quality_policy).lower() != "baseline",
-                        quality_policy=quality_policy,
-                        goal=RegionRefinementGoal.TEXT,
-                        page_rotation=page_rotation,
-                    ),
-                )
-                if not result.tokens and result.status in {"runtime_error", "timeout", "budget_blocked"} and warnings is not None:
+                target = None
+                if isinstance(engine, OCRPageFacade):
+                    visible_box = ocr_box.intersection(page.bbox)
+                    if visible_box is None or visible_box.area <= 0:
+                        continue
+                    ocr_box = visible_box
+                    try:
+                        target = engine.make_figure_refinement_target(
+                            integration_tokens, ocr_box, regions=integration_regions, native_lines=native_lines,
+                        )
+                    except ValueError:
+                        continue
+                try:
+                    result = refiner.refine(
+                        page_image,
+                        page_index,
+                        page.bbox,
+                        RegionRefinementRequest(
+                            bbox=ocr_box,
+                            quality_variants=str(quality_policy).lower() != "baseline",
+                            quality_policy=quality_policy,
+                            goal=RegionRefinementGoal.TEXT,
+                            page_rotation=page_rotation,
+                            integration_targets=(target,) if target is not None else (),
+                        ),
+                    )
+                    if target is not None:
+                        try:
+                            selected = list(engine.integrate_selected_tokens(result.tokens, target)) if result.tokens else []
+                        except IntegrationRejected:
+                            selected = []
+                    else:
+                        selected = [replace(token, provenance="figure_ocr") for token in result.tokens]
+                finally:
+                    if target is not None:
+                        engine.discard_selected_tokens(target)
+                if not result.tokens and result.status not in {"ok", "no_text"} and warnings is not None:
                     warnings.append(f"figure_ocr_failed:region={ocr_box}:status={result.status}:reason={result.reason_code}")
-                figure_tokens = [
-                    replace(token, provenance="figure_ocr")
-                    for token in result.tokens
-                ]
+                figure_tokens = selected
                 if not figure_tokens:
+                    if target is not None and result.tokens:
+                        refinements.append((ocr_box, [], [], [], [], result.ocr_passes, result.ocr_batches))
                     continue
                 all_lines = reconstruct_ocr_lines(figure_tokens, page_index, page.bbox, page_rotation=page_rotation)
                 figure_fusion = fuse_native_and_ocr(native_lines, figure_tokens)
@@ -3027,7 +3368,7 @@ def _refine_figure_ocr(
     return refinements
 
 
-def _subfigure_boxes(image: Any, page_bbox: BBox, figure_bbox: BBox, page_rotation: int = 0) -> list[BBox]:
+def _subfigure_boxes(image: Any, page_bbox: BBox, figure_bbox: BBox, page_rotation: int = 0, *, policy=None) -> list[BBox]:
     """Find well-separated horizontal subfigures using rendered ink gaps.
 
     Returns an empty list when the figure has no rendereable area within the
@@ -3039,43 +3380,25 @@ def _subfigure_boxes(image: Any, page_bbox: BBox, figure_bbox: BBox, page_rotati
     if crop is None:
         # Figure is completely outside the rendered page area; no subfigures.
         return []
-    width, height = _image_size(crop)
+    from .ocr.pipeline.policies import LEGACY_FIGURE_SEGMENTATION_POLICY
+
+    width, _ = _image_size(crop)
     visual_figure = figure_bbox.rotate_to_visual(page_rotation, page_bbox.width, page_bbox.height)
-    if width < 240 or height < 80 or visual_figure.width / max(visual_figure.height, 1.0) < 2.0:
-        return [figure_bbox]
     try:
-        pixels = list(crop.convert("L").getdata())
-    except MemoryError:
-        raise
-    except Exception:
-        return [figure_bbox]
-    occupied: list[bool] = []
-    for x in range(width):
-        dark = sum(
-            pixels[y * width + x] < 210
-            for y in range(height)
-        ) / max(height, 1)
-        occupied.append(dark > 0.025)
-    gaps: list[tuple[int, int]] = []
-    start: int | None = None
-    for index, value in enumerate(occupied + [True]):
-        if not value and start is None:
-            start = index
-        elif value and start is not None:
-            if index - start >= max(8, int(width * 0.025)):
-                gaps.append((start, index))
-            start = None
-    if not gaps:
-        return [figure_bbox]
-    segments: list[tuple[int, int]] = []
-    left = 0
-    for gap_left, gap_right in gaps:
-        if gap_left - left >= int(width * 0.18):
-            segments.append((left, gap_left))
-        left = gap_right
-    if width - left >= int(width * 0.18):
-        segments.append((left, width))
-    if len(segments) < 2 or len(segments) > 4:
+        segments = (policy or LEGACY_FIGURE_SEGMENTATION_POLICY).segments(
+            crop, aspect=visual_figure.width / max(visual_figure.height, 1.0),
+        )
+    finally:
+        close = getattr(crop, "close", None)
+        if callable(close):
+            close()
+    # A policy may narrow this core-selected figure, never extend its scope.
+    previous_end = 0
+    for left, right in segments:
+        if type(left) is not int or type(right) is not int or not (previous_end <= left < right <= width):
+            raise ValueError("Figure segmentation exceeds its selected crop or overlaps another segment")
+        previous_end = right
+    if segments == ((0, width),):
         return [figure_bbox]
     scale_x = visual_figure.width / max(width, 1)
     output: list[BBox] = []
@@ -3096,9 +3419,36 @@ def _subfigure_boxes(image: Any, page_bbox: BBox, figure_bbox: BBox, page_rotati
     return output
 
 
-def _replace_tokens_in_box(tokens: list[OcrToken], box: BBox, replacement: list[OcrToken]) -> list[OcrToken]:
-    outside = [token for token in tokens if not _line_in_box(token, box)]
-    return outside + replacement
+def _has_uncovered_image_area(native_page: Any, tables: list[Any]) -> bool:
+    """Return True when the page has at least one image bbox not substantially
+    covered by an already-detected native table.
+
+    VQ-09: Visual table detection should run even when native tables exist,
+    provided there is an image region that the native detector did not claim.
+    This enables hybrid pages (e.g. V5-P019/P024) to produce both a native-
+    ruled table and a raster table.
+    """
+    image_boxes = [
+        item.bbox for item in native_page.objects.images if item.bbox is not None
+    ]
+    if not image_boxes:
+        return False
+    if not tables:
+        return True
+    table_bboxes: list[Any] = []
+    for t in tables:
+        for frag in getattr(t, "page_fragments", []):
+            if getattr(frag, "bbox", None) is not None:
+                table_bboxes.append(frag.bbox)
+    if not table_bboxes:
+        return True
+    for img_bbox in image_boxes:
+        max_overlap = max(img_bbox.overlap_ratio(tb) for tb in table_bboxes)
+        if max_overlap < 0.5:
+            return True
+    return False
+
+
 
 
 def _crop_page_image(image: Any, page_bbox: BBox, region_bbox: BBox, page_rotation: int = 0) -> Any | None:
@@ -3172,6 +3522,29 @@ def _layout_regions_if_requested(
             details=_process_memory_snapshot(),
         )
         return [f"Layout detection unavailable: {type(exc).__name__}: {exc}"]
+
+
+def _rule_boxes(page: Any) -> list[BBox]:
+    """Vector-path boxes that can mark quotes: thin vertical bars and frames."""
+    boxes: list[BBox] = []
+    for path in page.objects.paths:
+        box = path.bbox
+        if box is None or box.area <= 0 or box.area > page.bbox.area * 0.5:
+            continue
+        bar = box.width <= 8.0 and box.height >= 8.0 and box.height >= 3.0 * box.width
+        frame = box.width >= 60.0 and box.height >= 12.0
+        if bar or frame:
+            boxes.append(box)
+    return boxes
+
+
+def _stroke_boxes(page: Any) -> list[BBox]:
+    """Thin horizontal strokes that can underline or strike through text."""
+    return [
+        path.bbox for path in page.objects.paths
+        if path.bbox is not None and 0 < path.bbox.height <= 2.5
+        and 4.0 <= path.bbox.width <= page.bbox.width * 0.6
+    ]
 
 
 def _clear_occluded_table_cells(tables: list[Any], boxes: list[BBox]) -> None:

@@ -37,10 +37,98 @@ def detect_repeated_headers_footers(pages: list[StructuredPage]) -> dict[str, li
         if len(by_page) < 2:
             continue
         selected = list(by_page.values())
-        if not _stable_edge_position(selected) or not _stable_style(selected):
+        # When native and OCR observations coexist, OCR positions may be
+        # noisier than native PDF coordinates.  Prefer native-only observations
+        # for stability checks so that variable OCR vertical positions do not
+        # incorrectly discard confirmed furniture keys.
+        native_selected = [
+            (k, l, p) for k, l, p in selected
+            if l.line_id is not None and l.line_id.startswith("native:")
+        ]
+        check_selected = native_selected if len(native_selected) >= 2 else selected
+        if not _stable_edge_position(check_selected) or not _stable_style(check_selected):
             continue
         confirmed[key] = sorted(by_page)
+    _confirm_ocr_variants(observations, confirmed)
     return confirmed
+
+
+# OCR furniture recurs with recognition noise ("GABARITO" read "CABAR O",
+# "·" read "•") and a page counter that may be read apart from the label.
+# Exact signatures then recur on one page each and nothing is confirmed.
+_OCR_VARIANT_SIMILARITY = 0.85
+_OCR_VARIANT_MINIMUM_LETTERS = 12
+_PAGE_COUNTER_REMNANT_RE = re.compile(r"<page-number>(?:\s+\S{1,3}\s+\d{1,4})?")
+
+
+def _ocr_variant_form(key: str) -> tuple[str, str, tuple[str, ...]]:
+    """(role, letters, digits) of a signature without its page counter.
+
+    Letters are compared with tolerance; any other number is semantic and
+    must match exactly, so "repetição 1" never joins "repetição 2".
+    """
+    role, _, text = key.partition(":")
+    text = _PAGE_COUNTER_REMNANT_RE.sub(" ", text)
+    letters = "".join(c for c in unicodedata.normalize("NFKD", text).casefold() if c.isalpha())
+    return role, letters, tuple(re.findall(r"\d+", text))
+
+
+def _confirm_ocr_variants(
+    observations: dict[str, list[tuple[int, str, TextLine, StructuredPage]]],
+    confirmed: dict[str, list[int]],
+) -> None:
+    """Confirm OCR furniture whose signatures differ only by recognition noise.
+
+    Only OCR observations take part: native text is exact evidence. Signatures
+    with identical letters once the page counter is removed form one group;
+    a group seen on two pages is an anchor. A one-page variant joins the most
+    similar anchor of its role and numbers, so a page title (unique per page)
+    never anchors anything. Each group must still pass the position and style
+    checks. A bare page counter read apart from its label is furniture on the
+    pages where a same-role line was confirmed.
+    """
+    from difflib import SequenceMatcher
+
+    groups: dict[tuple[str, str, tuple[str, ...]], list[str]] = {}
+    counters: list[str] = []
+    for key, values in sorted(observations.items()):
+        if any((line.line_id or "").startswith("native:") for _, _, line, _ in values):
+            continue
+        form = _ocr_variant_form(key)
+        if not form[1]:
+            counters.append(key)
+        elif len(form[1]) >= _OCR_VARIANT_MINIMUM_LETTERS:
+            groups.setdefault(form, []).append(key)
+
+    def pages_of(keys):
+        return {page for key in keys for page, *_ in observations[key]}
+
+    anchors = {form: list(keys) for form, keys in groups.items() if len(pages_of(keys)) >= 2}
+    for form, keys in groups.items():
+        if form in anchors:
+            continue
+        scored = [(SequenceMatcher(None, form[1], anchor[1]).ratio(), anchor) for anchor in anchors
+                  if anchor[0] == form[0] and anchor[2] == form[2]]
+        best = max(scored, default=None)
+        if best is not None and best[0] >= _OCR_VARIANT_SIMILARITY:
+            anchors[best[1]].extend(keys)
+    for members in anchors.values():
+        by_page: dict[int, tuple[str, TextLine, StructuredPage]] = {}
+        for key in members:
+            for page_index, kind, line, page in observations[key]:
+                by_page.setdefault(page_index, (kind, line, page))
+        selected = list(by_page.values())
+        if not _stable_edge_position(selected) or not _stable_style(selected):
+            continue
+        for key in members:
+            confirmed[key] = sorted(set(confirmed.get(key, ())) | set(by_page))
+    for key in counters:
+        role = key.partition(":")[0]
+        companion = {page for other, pages in confirmed.items()
+                     if other.startswith(role + ":") and _ocr_variant_form(other)[1] for page in pages}
+        pages = {page for page, *_ in observations[key]} & companion
+        if pages:
+            confirmed[key] = sorted(set(confirmed.get(key, ())) | pages)
 
 
 def repeated_line_keys(page: StructuredPage) -> dict[str, str]:
@@ -79,34 +167,54 @@ def _candidate_lines(page: StructuredPage) -> list[tuple[str, TextLine]]:
         lines = region.native_lines or region.ocr_lines
         all_lines.extend(lines)
         if region.kind == RegionKind.HEADER or region.edge_role == "top_candidate":
-            for line in lines:
-                candidates.append(("header", line))
-                explicit_ids.add(id(line))
+            role = "header"
         elif region.kind == RegionKind.FOOTER or region.edge_role == "bottom_candidate":
-            for line in lines:
-                candidates.append(("footer", line))
-                explicit_ids.add(id(line))
+            role = "footer"
+        else:
+            continue
+        for line in lines:
+            explicit_ids.add(id(line))
+            # A region label is not evidence for every line it contains: each
+            # suppressible line must itself sit at the page edge, in the same
+            # visual frame (/Rotate) used to confirm its repetition.
+            if _at_edge(line, page, role):
+                candidates.append((role, line))
 
-    if not all_lines:
-        return candidates
-
-    page_height = max(page.bbox.height, 1.0)
-    edge_band = max(24.0, page_height * 0.06)
-    top = page.bbox.y0 + edge_band
-    bottom = page.bbox.y1 - edge_band
-
+    # Edge bands of the other regions use the same visual (/Rotate) test, so
+    # an occurrence that is not at the visual edge is never a candidate: it
+    # can neither veto a repeated signature nor be suppressed.
     for line in all_lines:
         if id(line) in explicit_ids:
             continue
-        if line.bbox.cy <= top:
-            candidates.append(("header", line))
-        elif line.bbox.cy >= bottom:
-            candidates.append(("footer", line))
+        for role in ("header", "footer"):
+            near, far = _edge_extent(line, page, role)
+            # Band membership by the line center, as for the edge band itself.
+            if (near + far) / 2 <= _EDGE_FRACTION and _at_edge(line, page, role):
+                candidates.append((role, line))
+                break
 
     return candidates
 
 
+_SEMANTIC_CONTROL_RE = re.compile(
+    # VQ-25: Lines that carry unique semantic identifiers must never be
+    # treated as repeatable furniture, even if they appear in an edge band.
+    # Patterns: protocol numbers, page-control stamps (V5-P###, PROC-####),
+    # timestamps with unique values, and similar identifiers.
+    r"controle\s+de\s+p[áa]gina"   # explicit page-control label
+    r"|v\d+-p\d+"                   # corpus-style identifier (V5-P009)
+    r"|\bproc(?:esso)?\s*[nº:]\s*\d"  # process number
+    r"|\b\d{2}/\d{2}/\d{4}\b"      # date with year (unique per document)
+    r"|\b\d{4}-\d{2}-\d{2}\b",     # ISO date
+    re.IGNORECASE,
+)
+
+
 def _signature_key(kind: str, text: str) -> str | None:
+    # VQ-25: Reject lines that carry semantic unique identifiers — they must
+    # not be suppressed as repeating furniture even if their position is stable.
+    if _SEMANTIC_CONTROL_RE.search(text):
+        return None
     signature = _normalize_signature(text)
     if len(signature) < 3:
         return None
@@ -142,26 +250,57 @@ def _normalize_signature(text: str) -> str:
             "<page-number>",
             value,
         )
+    # Unlabelled "018 / 095" pagination: a line that is only a page counter
+    # over a fixed total. Other numbers stay part of the signature.
+    value = re.sub(r"^\d{1,4}(\s*/\s*\d{1,4})$", r"<page-number>\1", value)
 
     value = re.sub(r"\s+", " ", value)
     return value.strip(" -|·")
+
+
+_EDGE_FRACTION = 0.08
+# Furniture lines are compact: the side facing the body must stay close to the
+# edge as well. A line that starts at the edge but spans into the page (e.g. a
+# horizontal line on a /Rotate 90 page, vertical in the visual frame) is body.
+_EDGE_EXTENT_FRACTION = 0.12
+
+
+def _visual_box(line: TextLine, page: StructuredPage):
+    """Line box and page height in the upright (visual) frame of the page."""
+    box = line.bbox
+    if page.page_rotation % 360:
+        box = box.rotate_to_visual(page.page_rotation, page.bbox.width, page.bbox.height)
+        page_height = page.bbox.width if page.page_rotation % 180 else page.bbox.height
+    else:
+        page_height = page.bbox.height
+    return box, max(page_height, 1.0)
+
+
+def _edge_extent(line: TextLine, page: StructuredPage, role: str) -> tuple[float, float]:
+    """(near, far) visual distances of a line from its role's edge, as page fractions."""
+    box, page_height = _visual_box(line, page)
+    if role == "header":
+        near, far = box.y0, box.y1
+    else:
+        near, far = page_height - box.y1, page_height - box.y0
+    return max(near, 0.0) / page_height, max(far, 0.0) / page_height
+
+
+def _at_edge(line: TextLine, page: StructuredPage, role: str) -> bool:
+    near, far = _edge_extent(line, page, role)
+    return near <= _EDGE_FRACTION and far <= _EDGE_EXTENT_FRACTION
 
 
 def _stable_edge_position(
     values: list[tuple[str, TextLine, StructuredPage]],
 ) -> bool:
     normalized = []
-    edge_distances = []
-    for _, line, page in values:
-        box = line.bbox
-        if page.page_rotation % 360:
-            box = box.rotate_to_visual(page.page_rotation, page.bbox.width, page.bbox.height)
-            page_height = page.bbox.width if page.page_rotation % 180 else page.bbox.height
-        else:
-            page_height = page.bbox.height
-        normalized.append(box.cy / max(page_height, 1.0))
-        edge_distances.append(min(box.y0, page_height - box.y1) / max(page_height, 1.0))
-    if not normalized or max(edge_distances) > 0.08:
+    for kind, line, page in values:
+        if not _at_edge(line, page, kind):
+            return False
+        box, page_height = _visual_box(line, page)
+        normalized.append(box.cy / page_height)
+    if not normalized:
         return False
     return max(normalized) - min(normalized) <= 0.035
 
