@@ -123,7 +123,10 @@ def test_rapidocr_admission_tuning_does_not_change_other_engines():
     assert ADMISSION_POLICY.rejection_reason(token, request)
     assert replace(ADMISSION_POLICY, minimum_confidence=.5).rejection_reason(token, request) is None
     assert all(p.admission_policy.rejection_reason(token, request) is None
-               for p in (EasyOCRPipeline, PaddlePipeline, TesseractPipeline))
+               for p in (EasyOCRPipeline, TesseractPipeline))
+    # Paddle owns a separate instance calibrated for PP-OCRv6; RapidOCR tuning never reaches it.
+    assert PaddlePipeline.admission_policy is not ADMISSION_POLICY
+    assert replace(ADMISSION_POLICY, minimum_confidence=.5) != PaddlePipeline.admission_policy
 
 
 def test_quality_abstention_does_not_hide_invalid_geometry_or_make_a_runtime_failure_clean():
