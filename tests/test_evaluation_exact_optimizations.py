@@ -146,6 +146,8 @@ def test_full_ground_truth_self_control_is_complete_and_perfect(version, stem, r
     # V4's Markdown intentionally omits two blank pages; its manifesto declares
     # their empty expected_markdown explicitly and covers all 224 PDF pages.
     path = directory / reference if reference else None
+    if not manifesto.is_file() or (path is not None and not path.is_file()):
+        pytest.skip(f"gabarito de {version} ausente: corpus/{version} não é versionado")
     text = load_reference_text(path, manifesto)
     result = evaluate(EvaluationRequest(text, text, ref_path=path, manifesto_path=manifesto))
     assert len(result["per_page"]) == pages

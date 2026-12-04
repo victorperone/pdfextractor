@@ -753,18 +753,21 @@ class TestQualityCandidatePolicies:
 
     def test_adaptive_policy_makes_multiple_ocr_calls(self, monkeypatch):
         """quality_policy='adaptive' must trigger >1 detect call."""
+        pytest.importorskip("cv2")
         backend, counts = self._make_backend_with_counting_reader(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="adaptive")
         assert counts["detect"] >= 2, "adaptive must produce at least 2 candidates"
 
     def test_quality_variants_true_triggers_multi_pass(self, monkeypatch):
         """quality_variants=True must trigger >1 detect call."""
+        pytest.importorskip("cv2")
         backend, counts = self._make_backend_with_counting_reader(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_variants=True)
         assert counts["detect"] >= 2
 
     def test_exhaustive_policy_makes_more_calls_than_adaptive(self, monkeypatch):
         """quality_policy='exhaustive' must produce more candidates than 'adaptive'."""
+        pytest.importorskip("cv2")
         backend_a, counts_a = self._make_backend_with_counting_reader(monkeypatch)
         backend_a.recognize_page(_make_image(), 0, quality_policy="adaptive")
         adaptive_recognize = counts_a["recognize"]
@@ -782,6 +785,7 @@ class TestQualityCandidatePolicies:
 
     def test_candidate_selection_returns_non_empty_when_any_candidate_has_tokens(self, monkeypatch):
         """The best candidate with tokens must be returned."""
+        pytest.importorskip("cv2")
         backend, _ = self._make_backend_with_counting_reader(monkeypatch)
         from structured_pdf_text.geometry import BBox
         tokens = backend.recognize_page(
@@ -919,6 +923,7 @@ class TestCandidateDiagnostics:
 
     def test_adaptive_pass_produces_candidate_diagnostics(self, monkeypatch):
         """adaptive policy must populate candidate_diagnostics with >=2 entries."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="adaptive")
         diag = backend.consume_page_diagnostics()
@@ -929,6 +934,7 @@ class TestCandidateDiagnostics:
 
     def test_exhaustive_pass_produces_candidate_diagnostics(self, monkeypatch):
         """exhaustive policy must produce >=4 candidate entries."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="exhaustive")
         diag = backend.consume_page_diagnostics()
@@ -937,6 +943,7 @@ class TestCandidateDiagnostics:
 
     def test_candidate_diagnostics_contain_required_keys(self, monkeypatch):
         """Each candidate_diagnostics entry must have the documented keys."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="adaptive")
         diag = backend.consume_page_diagnostics()
@@ -946,6 +953,7 @@ class TestCandidateDiagnostics:
 
     def test_candidate_diagnostics_reset_on_next_consume(self, monkeypatch):
         """After consume, candidate_diagnostics must reset to empty."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="adaptive")
         backend.consume_page_diagnostics()
@@ -955,6 +963,7 @@ class TestCandidateDiagnostics:
 
     def test_candidate_diagnostics_include_rich_scoring_fields(self, monkeypatch):
         """§22: diagnostics must include low_conf_ratio, duplicate_ratio, replacement_char_ratio."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="adaptive")
         diag = backend.consume_page_diagnostics()
@@ -1140,6 +1149,7 @@ class TestExhaustiveLowContrastCandidate:
 
     def test_exhaustive_produces_five_or_more_candidates(self, monkeypatch):
         """§13: exhaustive policy adds low_contrast as 5th candidate family."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="exhaustive")
         diag = backend.consume_page_diagnostics()
@@ -1148,6 +1158,7 @@ class TestExhaustiveLowContrastCandidate:
 
     def test_exhaustive_includes_low_contrast_candidate_id(self, monkeypatch):
         """§13: exhaustive candidate list must include 'low_contrast' entry."""
+        pytest.importorskip("cv2")
         backend = self._make_counting_backend(monkeypatch)
         backend.recognize_page(_make_image(), 0, quality_policy="exhaustive")
         diag = backend.consume_page_diagnostics()

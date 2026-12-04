@@ -9,6 +9,8 @@ backend Tesseract; tokens sem ela seguem o caminho de reconstrução anterior.
 """
 from __future__ import annotations
 
+import pytest
+
 from structured_pdf_text.document import OcrToken, SourceKind
 from structured_pdf_text.geometry import BBox
 from structured_pdf_text.ocr.coordinates import map_tokens_to_page, offset_tokens
@@ -199,6 +201,7 @@ def test_text_like_ink_is_detected_in_lines_of_text_in_any_orientation():
 
 
 def test_graphic_only_page_has_no_text_like_ink():
+    pytest.importorskip("cv2")
     from PIL import ImageDraw
 
     from structured_pdf_text.api import _has_text_like_ink

@@ -33,6 +33,7 @@ def candidates():
     ('-R$ 351,00',.99,False),('-R$ 350,00',.70,False),('-R$ 350,00',None,False),('-Rs 350,00',.99,False),
     ('-R$ 3,500,0',.99,False),('-R$ 0350,00',.99,False)])
 def test_signed_currency_requires_an_entire_observed_direct_read(text,confidence,accepted):
+    pytest.importorskip("cv2")
     raw=[([[0,0],[140,0],[140,30],[0,30]],text,confidence)]
     reader=NS(recognize=Mock(return_value=raw));before=candidates();image=np.full((80,200),255,np.uint8)
     after=recover_signed_currency(reader,image,before,page_index=0,language='pt-BR')
@@ -47,6 +48,7 @@ def test_signed_currency_requires_an_entire_observed_direct_read(text,confidence
 
 
 def test_unconfirmed_negative_or_untyped_marker_does_not_trigger_inference():
+    pytest.importorskip("cv2")
     reader=NS(recognize=Mock())
     for groups in [candidates()[:2], [('a',[token('-Rs 350,00')]),('b',[token('-Rs 350,00')])]]:
         assert recover_signed_currency(reader,np.ones((80,200),np.uint8),groups,page_index=0,language='pt-BR')==groups
@@ -55,6 +57,7 @@ def test_unconfirmed_negative_or_untyped_marker_does_not_trigger_inference():
 
 @pytest.mark.parametrize('text',['+R$ 350,00','R$ +350,00'])
 def test_explicit_positive_currency_does_not_trigger_negative_only_verification(text):
+    pytest.importorskip("cv2")
     reader=NS(recognize=Mock())
     groups=candidates()
     groups[0]=('default',[token(text,.95)])
@@ -63,6 +66,7 @@ def test_explicit_positive_currency_does_not_trigger_negative_only_verification(
 
 
 def test_direct_gpu_failure_is_propagated_to_the_existing_retry_boundary():
+    pytest.importorskip("cv2")
     exc=RuntimeError('CUDA library not found');reader=NS(recognize=Mock(side_effect=exc))
     def propagate(error):raise error
     with pytest.raises(RuntimeError,match='CUDA library'):
@@ -179,6 +183,7 @@ def test_unmarked_overlapping_punctuation_keeps_legacy_spacing():
 
 
 def test_uniform_shadow_recovery_keeps_raster_frame_and_does_not_invent_a_grid():
+    pytest.importorskip("cv2")
     policy=EasyOCRTableStructureEngine()
     image=np.tile(np.linspace(120,255,800,dtype=np.uint8),(1000,1))
     recovered=policy.prepare_recovery_image(image)
@@ -194,6 +199,7 @@ def test_cell_recovery_never_loses_a_sign_from_a_malformed_marker():
 
 @pytest.mark.parametrize('quality,expected',[(None,'greedy'),('baseline','greedy'),('adaptive','beamsearch'),('exhaustive','beamsearch')])
 def test_direct_verification_uses_one_beam_pass_only_when_requested(quality,expected):
+    pytest.importorskip("cv2")
     from structured_pdf_text.ocr.backends.easyocr import EasyOCRBackend
     engine=object.__new__(EasyOCRBackend)
     engine._closed=False;engine._decoder='greedy';engine._beamwidth=5
@@ -206,6 +212,7 @@ def test_direct_verification_uses_one_beam_pass_only_when_requested(quality,expe
 
 
 def test_direct_currency_verification_uses_the_actual_clockwise_correction():
+    pytest.importorskip("cv2")
     groups=[(name,[replace(t,rotation=270) for t in tokens]) for name,tokens in candidates()]
     image=np.arange(80*200,dtype=np.uint8).reshape(80,200)
     reader=NS(recognize=Mock(return_value=[([], '-R$ 350,00', .95)]))

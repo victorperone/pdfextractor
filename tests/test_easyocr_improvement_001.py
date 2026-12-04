@@ -154,6 +154,7 @@ def test_exhaustive_orientation_does_not_hide_fatal_or_device_error(monkeypatch,
 
 @pytest.mark.parametrize('cpu_failure',[False,True])
 def test_regional_cuda_failure_uses_existing_cpu_retry_once(monkeypatch,caplog,cpu_failure):
+    pytest.importorskip("cv2")
     engine=object.__new__(backend.EasyOCRBackend)
     gpu_reader=SimpleNamespace(_pdfextractor_init_options={'lang_list':['pt','en'],'gpu':True})
     cpu_reader=SimpleNamespace()

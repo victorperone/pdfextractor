@@ -3,7 +3,6 @@ from types import SimpleNamespace as NS
 from dataclasses import replace
 from unittest.mock import Mock
 
-import cv2
 import numpy as np
 import pytest
 
@@ -31,6 +30,7 @@ def token(text, confidence=.95, box=(5, 5, 145, 35), rotation=0):
 
 
 def selection_image(marked=True):
+    cv2 = pytest.importorskip("cv2")
     image = np.full((100, 450), 255, np.uint8)
     cv2.rectangle(image, (100, 40), (129, 69), 0, 2)
     if marked:
@@ -133,6 +133,7 @@ def test_confusable_glyph_lists_need_substantial_shared_prose_before_trimming():
 
 
 def test_direct_content_ignores_fragmented_edge_rules_and_preserves_sign_and_cents():
+    cv2 = pytest.importorskip("cv2")
     image = np.full((60, 400), 255, np.uint8)
     cv2.line(image, (0, 1), (230, 1), 0, 1)
     cv2.line(image, (150, 58), (399, 58), 0, 1)
@@ -146,6 +147,7 @@ def test_direct_content_ignores_fragmented_edge_rules_and_preserves_sign_and_cen
 
 @pytest.mark.parametrize('shape', [(0, 0), (30, 100), (20, 20)])
 def test_blank_direct_content_is_bounded(shape):
+    pytest.importorskip("cv2")
     assert direct_content_box(np.full(shape, 255, np.uint8)) == (0, 0, shape[1], shape[0])
 
 
@@ -167,6 +169,7 @@ def numeric_candidates():
 
 
 def test_two_complete_percent_reads_override_the_confident_misread_suffix():
+    pytest.importorskip("cv2")
     reader = NS(recognize=Mock(return_value=[([], '+0,74%', .90)]))
     calls = Mock()
     candidates = numeric_candidates()
@@ -190,6 +193,7 @@ def test_two_complete_percent_reads_override_the_confident_misread_suffix():
     [('-0,74%', .99), ('-0,74%', .99)],
 ])
 def test_numeric_verification_abstains_on_changed_digits_disagreement_weakness_and_sign(reads):
+    pytest.importorskip("cv2")
     reader = NS(recognize=Mock(side_effect=[[([], text, confidence)] for text, confidence in reads]))
     candidates = numeric_candidates()
     recovered = recover_numeric_readings(reader, np.zeros((60, 200), np.uint8), candidates,
@@ -198,6 +202,7 @@ def test_numeric_verification_abstains_on_changed_digits_disagreement_weakness_a
 
 
 def test_verified_currency_repairs_separators_but_never_changes_cents():
+    pytest.importorskip("cv2")
     candidates = [('default', [token('Rs 120 000,00', .99)])]
     for text, accepted in [('R$ 120.000,00', True), ('R$ 12.000,00', False),
                            ('R$ 120.000,01', False), ('R$ 0120.000,00', False)]:
@@ -213,6 +218,7 @@ def test_verified_currency_repairs_separators_but_never_changes_cents():
     ('R$ 1,00','pt-BR',True), ('1,00','pt-BR',False), ('R$ 1,00','en',False),
 ])
 def test_ambiguous_as_currency_requires_observed_real_and_portuguese(context, language, expected):
+    pytest.importorskip("cv2")
     anchor = token('As 293.500,00', .99)
     candidates = [('default',[anchor,token(context,box=(5,40,145,70))])]
     reader = NS(recognize=Mock(return_value=[([], 'R$ 293.500,00', .95)]))
@@ -224,6 +230,7 @@ def test_ambiguous_as_currency_requires_observed_real_and_portuguese(context, la
 
 
 def test_direct_currency_must_not_override_explicit_ambiguous_marker_sign():
+    pytest.importorskip("cv2")
     candidates = [('default',[token('-As 12,00'),token('R$ 1,00',box=(5,40,145,70))])]
     reader = NS(recognize=Mock(return_value=[([], 'R$ +12,00', .99)]))
     assert recover_numeric_readings(reader,np.zeros((90,200),np.uint8),candidates,
@@ -231,6 +238,7 @@ def test_direct_currency_must_not_override_explicit_ambiguous_marker_sign():
 
 
 def test_numeric_verification_preserves_an_explicit_positive_currency_sign():
+    pytest.importorskip("cv2")
     candidates = [('default',[token('Rs +12,00')])]
     reader = NS(recognize=Mock(return_value=[([], 'R$ 12,00', .99)]))
     assert recover_numeric_readings(reader,np.zeros((60,200),np.uint8),candidates,
@@ -240,6 +248,7 @@ def test_numeric_verification_preserves_an_explicit_positive_currency_sign():
 
 
 def test_unsigned_percent_variant_cannot_hide_a_signed_aligned_observation():
+    pytest.importorskip("cv2")
     candidates = numeric_candidates()
     candidates[1][1][0] = token('0,749')
     reader = NS(recognize=Mock(return_value=[([], '0,74%', .99)]))
@@ -248,6 +257,7 @@ def test_unsigned_percent_variant_cannot_hide_a_signed_aligned_observation():
 
 
 def test_numeric_inference_is_bounded_and_resource_errors_propagate():
+    pytest.importorskip("cv2")
     candidates = [('default', [token('Rs 1,00', box=(5, i * 40, 145, i * 40 + 30)) for i in range(12)])]
     reader = NS(recognize=Mock(return_value=[]))
     recover_numeric_readings(reader, np.zeros((500, 200), np.uint8), candidates,

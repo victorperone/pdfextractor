@@ -77,6 +77,7 @@ def _skewed_page(angle):
 
 
 def test_aligned_raster_matches_the_page_the_engine_read():
+    pytest.importorskip("cv2")
     page = _skewed_page(-6.0)
     straightened, angle = _deskew_image(page)
     assert abs(angle) > 5.0

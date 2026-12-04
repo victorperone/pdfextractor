@@ -42,6 +42,7 @@ def _skew_of(image) -> float:
 
 @pytest.mark.parametrize("degrees", [1.5, -1.5, 2.5, -2.5, 4.5, -4.5])
 def test_deskew_removes_the_skew_instead_of_doubling_it(degrees):
+    pytest.importorskip("cv2")
     skewed = _text_page().rotate(degrees, fillcolor="white")
     corrected, applied = _deskew_image(skewed)
     assert applied != 0.0
@@ -51,6 +52,7 @@ def test_deskew_removes_the_skew_instead_of_doubling_it(degrees):
 def test_deskew_reports_the_historical_sign():
     # PIL turns counter-clockwise: the lines climb to the right (negative skew
     # in image coordinates), the value the engine always reported.
+    pytest.importorskip("cv2")
     _, applied = _deskew_image(_text_page().rotate(2.5, fillcolor="white"))
     assert applied == pytest.approx(-2.5, abs=0.1)
 

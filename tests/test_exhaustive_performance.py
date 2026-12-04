@@ -257,6 +257,7 @@ def test_setup_probes_real_style_reader_without_saved_language_list(monkeypatch,
 
 
 def test_region_refinement_counts_internal_variants_and_resets_per_request(exhaustive, monkeypatch):
+    pytest.importorskip("cv2")
     from structured_pdf_text.config import ExtractorConfig
     from structured_pdf_text.geometry import BBox
     from structured_pdf_text.ocr.recovery import OcrRegionRefiner, RegionRefinementRequest

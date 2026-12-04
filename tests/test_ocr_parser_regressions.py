@@ -423,6 +423,7 @@ class TestClahePreprocessing:
 
     def test_exhaustive_includes_clahe_candidate(self, monkeypatch):
         """§14: exhaustive candidate list must include the 'clahe' entry."""
+        pytest.importorskip("cv2")
         import numpy as np
         backend = self._make_exhaustive_counting_backend(monkeypatch)
         img = np.full((100, 120, 3), 128, dtype=np.uint8)
@@ -433,6 +434,7 @@ class TestClahePreprocessing:
 
     def test_exhaustive_has_six_or_more_candidates(self, monkeypatch):
         """§14: exhaustive adds clahe as 6th candidate, total >= 6."""
+        pytest.importorskip("cv2")
         import numpy as np
         backend = self._make_exhaustive_counting_backend(monkeypatch)
         img = np.full((100, 120, 3), 128, dtype=np.uint8)
@@ -658,6 +660,7 @@ class TestExhaustiveNewCandidates:
 
     def test_exhaustive_wordbeamsearch_candidate_added(self, monkeypatch):
         """§9: wordbeamsearch candidate appears when base decoder is greedy."""
+        pytest.importorskip("cv2")
         import numpy as np
         backend = self._make_backend(monkeypatch)
         img = np.full((100, 120, 3), 128, dtype=np.uint8)
@@ -668,6 +671,7 @@ class TestExhaustiveNewCandidates:
 
     def test_exhaustive_wordbeamsearch_not_added_if_already_wbs(self, monkeypatch):
         """§9: wordbeamsearch candidate is skipped when base decoder is already wordbeamsearch."""
+        pytest.importorskip("cv2")
         import numpy as np
         monkeypatch.setenv("EASYOCR_DECODER", "wordbeamsearch")
         backend = self._make_backend(monkeypatch)
@@ -681,6 +685,7 @@ class TestExhaustiveNewCandidates:
 
     def test_exhaustive_total_candidates_ten_or_more(self, monkeypatch):
         """§9/§10/§15/§17: exhaustive produces up to 10 candidates (env-dependent)."""
+        pytest.importorskip("cv2")
         import numpy as np
         backend = self._make_backend(monkeypatch)
         img = np.full((100, 120, 3), 128, dtype=np.uint8)
@@ -692,6 +697,7 @@ class TestExhaustiveNewCandidates:
 
     def test_exhaustive_high_mag_candidate_added(self, monkeypatch):
         """§17: high_mag candidate must appear when base mag_ratio < 2.5."""
+        pytest.importorskip("cv2")
         import numpy as np
         monkeypatch.setenv("EASYOCR_MAG_RATIO", "1.2")
         backend = self._make_backend(monkeypatch)
