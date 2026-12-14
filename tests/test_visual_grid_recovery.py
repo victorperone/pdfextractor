@@ -408,3 +408,48 @@ def test_visual_pipe_guard_accepts_clean_content() -> None:
     ]
     grid = _make_grid(3, 3)
     assert _has_visual_table_text_support(cells, grid)
+
+
+def test_visual_standalone_pipe_guard_rejects_grid_with_bare_pipe_cells() -> None:
+    """Standalone '|' cells (entire cell = ruling glyph) must trigger the garble guard.
+
+    Mirrors V9 p091: rotated grid where Tesseract reads vertical rules as isolated
+    '|' tokens rather than mid-word pipes.  The cell text IS '|', not 'word|word'.
+    After lstrip/rstrip the cell would be empty — the original guard missed this.
+    With Fix-V9-09b, cells whose entire content is ruling glyphs are also counted.
+    """
+    cells = [
+        _make_visual_cell(0, 0, "Central"),
+        _make_visual_cell(0, 1, "de"),
+        _make_visual_cell(0, 2, "atendimento"),
+        _make_visual_cell(0, 3, "documental:"),
+        _make_visual_cell(0, 4, "(79)"),
+        _make_visual_cell(0, 5, "2000-097"),
+        _make_visual_cell(0, 6, "|"),              # standalone pipe — ruling glyph cell
+        _make_visual_cell(0, 7, "nrotocolo"),      # garbled word
+        _make_visual_cell(0, 8, "V9-2026-007298"),
+        _make_visual_cell(0, 9, "|"),              # standalone pipe
+        _make_visual_cell(0, 10, "recnocsta"),     # garbled word
+        _make_visual_cell(0, 11, "08/10/2026"),
+    ]
+    grid = _make_grid(1, 12)
+    # 12 populated cells; 2 are standalone '|' → 2/12 ≈ 16.7% >= 8%
+    assert not _has_visual_table_text_support(cells, grid, reject_embedded_pipes=True)
+
+
+def test_visual_standalone_pipe_guard_accepts_table_with_no_pipe_cells() -> None:
+    """A table with no pipe cells at all must not be affected by the standalone-pipe guard."""
+    cells = [
+        _make_visual_cell(0, 0, "Coluna A"),
+        _make_visual_cell(0, 1, "Coluna B"),
+        _make_visual_cell(0, 2, "Resultado"),
+        _make_visual_cell(1, 0, "V3"),
+        _make_visual_cell(1, 1, "V4"),
+        _make_visual_cell(1, 2, "aprovado"),
+        _make_visual_cell(2, 0, "X"),
+        _make_visual_cell(2, 1, "Y"),
+        _make_visual_cell(2, 2, "pendente"),
+    ]
+    grid = _make_grid(3, 3)
+    # 9 cells, 0 pipe cells → 0% < 8% → should accept
+    assert _has_visual_table_text_support(cells, grid, reject_embedded_pipes=True)

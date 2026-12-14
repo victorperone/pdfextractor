@@ -19,6 +19,7 @@ import functools
 import math
 import re
 import threading
+from dataclasses import replace as _dataclass_replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
@@ -225,6 +226,12 @@ class PdfiumNativeEvidenceSource:
 
             structure_tree = _extract_structure_tree(page)
             objects = _with_structure_tree(objects, structure_tree)
+            # M3: replace text of characters whose unicode mapping failed using
+            # ActualText from the structure tree, when available.
+            if structure_tree.available and structure_tree.raw_summary:
+                actual_text_index = _build_actual_text_index(structure_tree.raw_summary)
+                if actual_text_index:
+                    characters = apply_actual_text_fallback(characters, actual_text_index)
             self._record_extraction_metrics(
                 len(characters),
                 character_capabilities,
@@ -1487,6 +1494,43 @@ def _structure_element_summary(
             result["marked_content_id"] = int(marked_content(element))
         except Exception as exc:
             _rethrow_native_fatal(exc)
+    # M4: read ColSpan/RowSpan for table cell elements.
+    get_str_attr = getattr(pdfium_c, "FPDF_StructElement_GetStringAttribute", None)
+    if get_str_attr is not None:
+        type_str = (result.get("type") or "").upper()
+        if type_str in ("TD", "TH"):
+            for attr_key, result_key in (("ColSpan", "colspan"), ("RowSpan", "rowspan")):
+                raw_val = _read_struct_string_attribute(get_str_attr, element, attr_key)
+                if raw_val is not None:
+                    try:
+                        span_val = max(1, int(float(raw_val)))
+                        if span_val > 1:
+                            result[result_key] = span_val
+                    except (ValueError, TypeError):
+                        pass
+    # M2: collect all MCIDs when the multi-value API is available.
+    # GetMarkedContentID returns -1 for composite elements (multiple content
+    # streams), so the count+index pair is the authoritative source.
+    count_fn = getattr(pdfium_c, "FPDF_StructElement_GetMarkedContentIdCount", None)
+    at_fn = getattr(pdfium_c, "FPDF_StructElement_GetMarkedContentIdAtIndex", None)
+    if count_fn is not None and at_fn is not None:
+        try:
+            count = int(count_fn(element))
+            mcids = [int(at_fn(element, i)) for i in range(count)]
+            valid = [m for m in mcids if m >= 0]
+            if valid:
+                result["marked_content_ids"] = valid
+        except Exception as exc:
+            _rethrow_native_fatal(exc)
+    # M2: leaf elements may expose their MCID via GetChildMarkedContentID.
+    child_mcid_fn = getattr(pdfium_c, "FPDF_StructElement_GetChildMarkedContentID", None)
+    if child_mcid_fn is not None:
+        try:
+            child_mcid = int(child_mcid_fn(element))
+            if child_mcid >= 0:
+                result["child_marked_content_id"] = child_mcid
+        except Exception as exc:
+            _rethrow_native_fatal(exc)
     children: list[dict[str, Any]] = []
     if count_children is not None and get_child is not None:
         try:
@@ -1561,3 +1605,97 @@ def _safe_float(value: Any) -> float | None:
 
 def _count_structure_nodes(elements: list[dict[str, Any]]) -> int:
     return sum(1 + _count_structure_nodes(item.get("children", [])) for item in elements)
+
+
+# ---------------------------------------------------------------------------
+# M4: Read a named string attribute from a structure element (ColSpan/RowSpan)
+# ---------------------------------------------------------------------------
+
+def _read_struct_string_attribute(fn: Any, element: Any, key: str) -> str | None:
+    """Read a named structure attribute as a string via PDFium.
+
+    ``fn`` is ``FPDF_StructElement_GetStringAttribute``. Returns ``None`` when
+    the attribute is absent, the function is unavailable, or any error occurs.
+    The returned string is decoded from UTF-16LE, matching the convention used
+    by other PDFium string getters in this module.
+    """
+    if fn is None or element is None:
+        return None
+    try:
+        b_key = key.encode("latin-1")
+        size = int(fn(element, b_key, None, 0))
+        if size <= 0:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        fn(element, b_key, ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ushort)), size)
+        raw = bytes(buffer.raw[:size])
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            raw = raw[2:]
+        if len(raw) % 2:
+            raw = raw[:-1]
+        value = raw.decode("utf-16-le", errors="replace").rstrip("\x00").strip()
+        return value or None
+    except Exception as exc:
+        _rethrow_native_fatal(exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# M3: ActualText fallback for characters with unicode_mapping_failed
+# ---------------------------------------------------------------------------
+
+def _build_actual_text_index(raw_summary: dict[str, Any]) -> dict[int, str]:
+    """Build an MCID → actual_text map from a structure tree raw_summary.
+
+    Walks the element tree recursively. For each node that has ``actual_text``
+    defined, all associated MCIDs (from ``marked_content_ids``, the legacy
+    ``marked_content_id``, or ``child_marked_content_id``) are mapped to that
+    text. This index is consumed by :func:`apply_actual_text_fallback`.
+    """
+    index: dict[int, str] = {}
+    _walk_actual_text(raw_summary.get("elements", []), index)
+    return index
+
+
+def _walk_actual_text(elements: list[dict[str, Any]], index: dict[int, str]) -> None:
+    for node in elements:
+        actual = node.get("actual_text")
+        if actual:
+            # Multi-MCID (M2 key)
+            for mcid in node.get("marked_content_ids", []):
+                if mcid >= 0:
+                    index[mcid] = actual
+            # Legacy single-MCID key
+            legacy = node.get("marked_content_id")
+            if isinstance(legacy, int) and legacy >= 0:
+                index.setdefault(legacy, actual)
+            # Leaf child MCID
+            child = node.get("child_marked_content_id")
+            if isinstance(child, int) and child >= 0:
+                index.setdefault(child, actual)
+        _walk_actual_text(node.get("children", []), index)
+
+
+def apply_actual_text_fallback(
+    characters: list[NativeCharacter],
+    index: dict[int, str],
+) -> list[NativeCharacter]:
+    """Replace text of characters whose unicode mapping failed using *index*.
+
+    Only characters with ``unicode_mapping_failed=True`` and a ``marked_content_id``
+    present in *index* are modified. All other characters are returned unchanged.
+    The ``unicode_mapping_failed`` flag is preserved so callers can still audit
+    which characters needed correction.
+    """
+    if not index:
+        return characters
+    result: list[NativeCharacter] = []
+    for char in characters:
+        if (
+            char.unicode_mapping_failed
+            and char.marked_content_id is not None
+            and char.marked_content_id in index
+        ):
+            char = _dataclass_replace(char, text=index[char.marked_content_id])
+        result.append(char)
+    return result

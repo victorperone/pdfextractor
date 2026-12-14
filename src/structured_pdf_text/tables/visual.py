@@ -493,13 +493,20 @@ def _has_visual_table_text_support(
     # "|" inside a cell as real content (e.g. "A|B"), so the veto is opt-in.
     if reject_embedded_pipes:
         # Rotated/mirrored grid tables produce garbled OCR where vertical grid
-        # lines are read as "|".  These embedded pipes appear mid-word (e.g.
-        # "Je|nbay", "09'9€T'Z| SU") — distinct from legitimate border-pipe
-        # tables where "|" appears only as a leading/trailing border artifact
-        # (e.g. "| Caneta TOIA |", "| Pago").  Reject when ≥8 % of populated
-        # cells contain "|" that is NOT explained by leading/trailing borders.
+        # lines are read as "|".  Two forms appear:
+        #   1. Mid-word pipes: "Je|nbay", "09'9€T'Z| SU" — after stripping
+        #      leading/trailing "|", a "|" remains inside the cell text.
+        #   2. Standalone-pipe cells: entire cell text is "|" (or ruling glyphs)
+        #      — the grid vertical rule was OCR'd as an isolated token.
+        # Both are distinct from legitimate border-pipe tables where "|" appears
+        # only as a leading/trailing border artifact (e.g. "| Caneta TOIA |").
+        # Reject when ≥8 % of populated cells show either form of pipe garble.
+        _ruling = frozenset("|¦│┃‖")
         embedded_pipe_count = sum(
+            # mid-word pipe: "|" remains after stripping border glyphs
             "|" in cell.text.strip().lstrip("|").rstrip("|").strip()
+            # standalone-pipe cell: text is entirely ruling glyphs/spaces
+            or not cell.text.strip().strip("".join(_ruling) + " ")
             for cell in populated
         )
         if embedded_pipe_count / len(populated) >= 0.08:

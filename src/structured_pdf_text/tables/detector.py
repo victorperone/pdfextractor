@@ -47,6 +47,7 @@ from structured_pdf_text.document import (
     NativePageEvidence,
     RegionKind,
     StructuredTable,
+    StructureTreeEvidence,
     TableCell,
     TableFragment,
     TableMethod,
@@ -560,6 +561,29 @@ def _table_from_grid(
                     rs += 1
                 span_map[(row, col)] = (rs, cs)
 
+    # M4: override geometric spans with structural ColSpan/RowSpan data.
+    # Requires M2 (accurate MCIDs) + M4A (attribute extraction in raw_summary).
+    struct_tree = getattr(getattr(page, "objects", None), "structure_tree", None)
+    struct_index = _extract_structural_spans(struct_tree)
+    if struct_index:
+        # Build per-cell MCID sets from already-known token positions (fast: O(tokens))
+        # We use the grid edges as a quick spatial filter instead of running
+        # tokens_in_cell twice — the lines are already sorted by y0.
+        cell_mcids: dict[tuple[int, int], set[int]] = {}
+        for line in lines:
+            for token in line.tokens:
+                if token.bbox.area == 0:
+                    continue
+                for row in range(n_rows):
+                    for col in range(n_cols):
+                        x0, y0 = grid.x_edges[col], grid.y_edges[row]
+                        x1, y1 = grid.x_edges[col + 1], grid.y_edges[row + 1]
+                        if (x0 <= token.bbox.cx <= x1 and y0 <= token.bbox.cy <= y1):
+                            mcid = getattr(token, "marked_content_id", None)
+                            if mcid is not None and mcid >= 0:
+                                cell_mcids.setdefault((row, col), set()).add(mcid)
+        span_map = _apply_structural_span_override(span_map, struct_index, cell_mcids)
+
     for (row, col), (rs, cs) in span_map.items():
         for r in range(row, row + rs):
             for c in range(col, col + cs):
@@ -794,3 +818,71 @@ def _cluster_edges(values: list[float], tolerance: float) -> list[float]:
 
 def _is_background(box: BBox, page_bbox: BBox) -> bool:
     return box.overlap_ratio(page_bbox) >= 0.98 and box.area / max(page_bbox.area, 1.0) >= 0.90
+
+
+# ---------------------------------------------------------------------------
+# M4: structural span extraction and override
+# ---------------------------------------------------------------------------
+
+def _extract_structural_spans(
+    structure_tree: StructureTreeEvidence | None,
+) -> dict[int, tuple[int, int]]:
+    """Return {mcid: (rowspan, colspan)} for every TD/TH with span > 1.
+
+    Reads the ``colspan`` / ``rowspan`` keys that :func:`~structured_pdf_text
+    .native.pdfium_source._structure_element_summary` stores for table cell
+    elements. Only cells with at least one span > 1 are indexed, since default
+    (1, 1) needs no override.
+    """
+    if structure_tree is None or not structure_tree.available or not structure_tree.raw_summary:
+        return {}
+    index: dict[int, tuple[int, int]] = {}
+    _walk_structural_spans(structure_tree.raw_summary.get("elements", []), index)
+    return index
+
+
+def _walk_structural_spans(
+    elements: list[dict],
+    index: dict[int, tuple[int, int]],
+) -> None:
+    for node in elements:
+        typ = (node.get("type") or "").upper()
+        if typ in ("TD", "TH"):
+            rs = node.get("rowspan", 1)
+            cs = node.get("colspan", 1)
+            if rs > 1 or cs > 1:
+                for mcid in node.get("marked_content_ids", []):
+                    if mcid >= 0:
+                        index[mcid] = (rs, cs)
+                legacy = node.get("marked_content_id")
+                if isinstance(legacy, int) and legacy >= 0:
+                    index.setdefault(legacy, (rs, cs))
+        _walk_structural_spans(node.get("children", []), index)
+
+
+def _apply_structural_span_override(
+    span_map: dict[tuple[int, int], tuple[int, int]],
+    struct_index: dict[int, tuple[int, int]],
+    cell_mcids: dict[tuple[int, int], set[int]],
+) -> dict[tuple[int, int], tuple[int, int]]:
+    """Override geometric spans with structural data where available.
+
+    For each cell ``(row, col)`` in *span_map*, look up its MCIDs in
+    *cell_mcids* and check whether any of them appear in *struct_index*. If a
+    structural span is found **and it is strictly larger** than the geometric
+    one (by area: rs×cs), replace the entry. Smaller structural spans are
+    ignored — the geometric detector may see merged cells that the structure
+    tree misrepresents for partially tagged documents.
+    """
+    if not struct_index:
+        return span_map
+    result = dict(span_map)
+    for (row, col), (geo_rs, geo_cs) in span_map.items():
+        mcids = cell_mcids.get((row, col), set())
+        for mcid in mcids:
+            if mcid in struct_index:
+                str_rs, str_cs = struct_index[mcid]
+                if str_rs * str_cs > geo_rs * geo_cs:
+                    result[(row, col)] = (str_rs, str_cs)
+                break
+    return result
