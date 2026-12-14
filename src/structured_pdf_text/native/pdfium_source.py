@@ -701,7 +701,8 @@ class PdfiumNativeEvidenceSource:
                     )
                 )
             elif object_type == path_type:
-                paths.append(PathEvidence(page_index, object_index, bbox, level))
+                fill_color, is_filled = _get_path_fill_color(getattr(obj, "raw", None))
+                paths.append(PathEvidence(page_index, object_index, bbox, level, fill_color, is_filled))
 
         capabilities = {
             "page_objects": hasattr(page, "get_objects"),
@@ -1638,6 +1639,39 @@ def _read_struct_string_attribute(fn: Any, element: Any, key: str) -> str | None
     except Exception as exc:
         _rethrow_native_fatal(exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Ciclo B: fill color extraction from PATH objects (shading detection)
+# ---------------------------------------------------------------------------
+
+def _get_path_fill_color(raw_object: Any) -> tuple[tuple[int, int, int, int] | None, bool]:
+    """Extract fill color from a raw PDFium path object.
+
+    Returns ``(fill_color, is_filled)`` where ``fill_color`` is a
+    ``(r, g, b, a)`` tuple and ``is_filled`` is True when the object has a
+    visible fill (alpha > 0). Returns ``(None, False)`` when the API is
+    unavailable or the object has no fill color.
+    """
+    if pdfium_c is None or raw_object is None:
+        return None, False
+    function = getattr(pdfium_c, "FPDFPageObj_GetFillColor", None)
+    if function is None:
+        return None, False
+    try:
+        r = ctypes.c_uint()
+        g = ctypes.c_uint()
+        b = ctypes.c_uint()
+        a = ctypes.c_uint()
+        if not function(raw_object, r, g, b, a):
+            return None, False
+        if a.value == 0:
+            return None, False
+        fill_color = (r.value, g.value, b.value, a.value)
+        return fill_color, True
+    except Exception as exc:
+        _rethrow_native_fatal(exc)
+        return None, False
 
 
 # ---------------------------------------------------------------------------

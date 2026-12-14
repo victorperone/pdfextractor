@@ -350,8 +350,13 @@ def _render_table(table: StructuredTable) -> str:
     # exactly 1 row and >1 columns — a true header-only table with no data rows).
     # Multi-row data tables (header_rows=()) stay as HTML: pipe would falsely mark
     # the first data row as a header.  Single-cell tables (1×1) also stay as HTML.
+    # A single-row table with no designated header (header_rows=()) is a
+    # header-only table with zero data rows — render as pipe, not HTML.
+    # Multi-row headerless tables stay as HTML to avoid falsely marking the
+    # first data row as a header.
     _is_header_only_pipe = table.header_rows == () and table.row_count == 1 and table.column_count > 1
-    if any(cell.rowspan > 1 or cell.colspan > 1 for cell in table.cells) or table.header_rows != (0,):
+    if any(cell.rowspan > 1 or cell.colspan > 1 for cell in table.cells) or (
+            table.header_rows != (0,) and not _is_header_only_pipe):
         return _render_spanned_table_html(table)
 
     row_count = max(

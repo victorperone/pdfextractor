@@ -45,7 +45,9 @@ from statistics import median
 from structured_pdf_text.document import (
     LayoutRegion,
     NativePageEvidence,
+    RegionDecision,
     RegionKind,
+    RegionQuality,
     StructuredTable,
     StructureTreeEvidence,
     TableCell,
@@ -63,6 +65,7 @@ from structured_pdf_text.tables.text_join import (
 )
 from structured_pdf_text.tables.cells import tokens_in_cell
 from structured_pdf_text.tables.relaxed import detect_relaxed_table
+from structured_pdf_text.tables.shading import ShadingEvidence, detect_shading_bands
 from structured_pdf_text.tables.text_tracks import complete_borderless_cells, detect_borderless_table
 
 
@@ -149,6 +152,21 @@ def detect_tables_native(
             ]
             tables.append(_table_from_grid(page, region.region_id, grid, lines))
 
+    # Tier 1.5: shading-based detection (Ciclo B).
+    # Runs when alternating fill-color bands are found on the page. Creates a
+    # synthetic region from all native lines within the shading extent and
+    # delegates column detection to the existing borderless text-track tier.
+    # Only activates when no existing table already covers the shading area.
+    shading = detect_shading_bands(
+        list(page.objects.paths),
+        page.bbox.width,
+        page.bbox.height,
+    )
+    if shading is not None:
+        shading_table = _detect_from_shading(page, shading, regions or [], tables)
+        if shading_table is not None:
+            tables.append(shading_table)
+
     # A borderless table has no path-derived TABLE region. Search only
     # text-bearing region kinds and reject candidates through recurrent-track
     # and prose-continuity evidence before accepting them.
@@ -214,6 +232,81 @@ def _region_overlaps_table(region: LayoutRegion, table: StructuredTable) -> bool
         region.bbox.overlap_ratio(box) >= 0.50
         or box.overlap_ratio(region.bbox) >= 0.50
         for box in boxes
+    )
+
+
+def _bbox_overlaps_table(bbox: BBox, table: StructuredTable) -> bool:
+    boxes = [fragment.bbox for fragment in table.page_fragments if fragment.bbox is not None]
+    return any(
+        bbox.overlap_ratio(box) >= 0.40
+        or box.overlap_ratio(bbox) >= 0.40
+        for box in boxes
+    )
+
+
+def _detect_from_shading(
+    page: NativePageEvidence,
+    shading: ShadingEvidence,
+    regions: list[LayoutRegion],
+    existing_tables: list[StructuredTable],
+) -> StructuredTable | None:
+    """Build a table candidate from shading band evidence (Tier 1.5).
+
+    Collects all native lines from *regions* that fall within the shading
+    extent and creates a synthetic LayoutRegion. Delegates to
+    :func:`detect_borderless_table` for column detection and cell assembly.
+    Returns ``None`` when the shading area is already covered by a detected
+    table or when the text alignment is insufficient to build a table.
+    """
+    if not shading.bands:
+        return None
+    shading_bbox = BBox(
+        shading.x0,
+        shading.bands[0].y0,
+        shading.x1,
+        shading.bands[-1].y1,
+    )
+    if any(_bbox_overlaps_table(shading_bbox, table) for table in existing_tables):
+        return None
+
+    eligible_kinds = {
+        RegionKind.TEXT,
+        RegionKind.LIST,
+        RegionKind.UNKNOWN,
+        RegionKind.TABLE,
+    }
+    lines: list[TextLine] = []
+    for region in regions:
+        if region.kind not in eligible_kinds:
+            continue
+        if shading_bbox.overlap_ratio(region.bbox) > 0.05 or region.bbox.overlap_ratio(shading_bbox) > 0.05:
+            lines.extend(region.native_lines)
+    if len(lines) < 3:
+        return None
+
+    all_bboxes = [line.bbox for line in lines if line.bbox is not None]
+    if not all_bboxes:
+        return None
+    region_bbox = BBox(
+        min(b.x0 for b in all_bboxes),
+        min(b.y0 for b in all_bboxes),
+        max(b.x1 for b in all_bboxes),
+        max(b.y1 for b in all_bboxes),
+    )
+
+    synthetic = LayoutRegion(
+        region_id=f"page-{page.page_index + 1}:shading",
+        kind=RegionKind.TABLE,
+        bbox=region_bbox,
+        layout_confidence=0.75,
+        native_lines=lines,
+        ocr_tokens=[],
+        quality=RegionQuality(decision=RegionDecision.KEEP_NATIVE),
+    )
+    return detect_borderless_table(
+        page,
+        synthetic,
+        table_id=f"page-{page.page_index + 1}:shading-table",
     )
 
 

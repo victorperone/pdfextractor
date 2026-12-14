@@ -183,6 +183,8 @@ class PathEvidence:
     object_index: int
     bbox: BBox | None
     level: int | None = None
+    fill_color: tuple[int, int, int, int] | None = None
+    is_filled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

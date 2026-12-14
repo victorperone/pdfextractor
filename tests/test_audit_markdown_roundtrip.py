@@ -194,6 +194,34 @@ class TestGFMTableRoundtrip:
         assert "-0,00" in md
 
 
+    def test_header_only_table_renders_as_pipe_not_html(self):
+        """A1: 1-row table with header_rows=() must render as pipe table (QA-P047 scenario)."""
+        cells = [_cell(0, 0, "Pedido"), _cell(0, 1, "Produto"), _cell(0, 2, "Valor")]
+        md = _render_table(_table(cells, row_count=1, col_count=3, header_rows=()))
+        assert "<table>" not in md, "header-only table must not render as HTML"
+        assert "| Pedido | Produto | Valor |" in md
+
+    def test_multirow_headerless_still_uses_html(self):
+        """A1: multi-row table with header_rows=() must still render as HTML (no false header)."""
+        cells = [
+            _cell(0, 0, "001"), _cell(0, 1, "Item A"),
+            _cell(1, 0, "002"), _cell(1, 1, "Item B"),
+        ]
+        md = _render_table(_table(cells, row_count=2, col_count=2, header_rows=()))
+        assert "<table>" in md, "multi-row headerless table must stay as HTML"
+
+    def test_cell_newline_renders_as_br_in_pipe_table(self):
+        """A2: cell text with \\n must become <br> in pipe table output."""
+        cells = [
+            _cell(0, 0, "Código"), _cell(0, 1, "Descrição"),
+            _cell(1, 0, "ST-01"), _cell(1, 1, "Curva 90°\nDN 400"),
+        ]
+        md = _render_table(_table(cells, row_count=2, col_count=2))
+        assert "<br>" in md, "multiline cell must use <br> not plain space"
+        assert "Curva 90°" in md
+        assert "DN 400" in md
+
+
 # ---------------------------------------------------------------------------
 # HTML spanned table
 # ---------------------------------------------------------------------------
@@ -458,16 +486,17 @@ class TestStructuralInvariants:
         assert "Seção" in rendered
 
     def test_header_only_table_renders_as_pipe_not_html(self):
-        """Fix-F15: single-row table with header_rows=() must use pipe format.
+        """Fix-F15/A1: single-row table with header_rows=() must use pipe format.
 
         infer_header_rows() returns () for tables without body rows (header_only_table).
         The renderer must not treat this as 'unusual headers' and fall back to HTML.
         V6 pages 014/049/070 condition: adjacent_tables+header_only_table+narrow_ocr_table.
+        QA-P047 (V3): | Pedido | Produto | Valor | with zero data rows.
         """
         cells = [_cell(0, 0, "Campo"), _cell(0, 1, "Status")]
         md = _render_table(_table(cells, 1, 2, header_rows=()))
-        # Without a detected header row a pipe table would invent one: HTML keeps the row as data.
-        assert "<table>" in md
+        assert "<table>" not in md, "header-only 1-row table must render as pipe, not HTML"
+        assert "| Campo | Status |" in md
 
     def test_multi_header_rows_still_uses_html(self):
         """Tables with header_rows=(0,1) must still use HTML to preserve multi-header."""
