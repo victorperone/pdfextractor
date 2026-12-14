@@ -808,7 +808,7 @@ def _cell_text_preserving_vertical_lines(
     unassigned = [token for token in tokens if id(token) not in assigned_ids]
     if unassigned:
         fragments.append(join_table_tokens(unassigned))
-    return " ".join(fragment for fragment in fragments if fragment).strip()
+    return "\n".join(fragment for fragment in fragments if fragment).strip()
 
 
 _RAISED_MARKS = frozenset("`'\"´^~°ºª’‘“”")

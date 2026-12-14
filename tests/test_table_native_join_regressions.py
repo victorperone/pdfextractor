@@ -16,6 +16,7 @@ from structured_pdf_text.tables.detector import (
     _cell_text_preserving_vertical_lines,
     detect_tables_native,
 )
+from structured_pdf_text.tables.text_join import recover_cell_text
 
 
 def _numeric_lines() -> list[TextLine]:
@@ -92,3 +93,44 @@ def test_native_decimal_glyphs_keep_order_in_all_table_reconstruction_tiers() ->
     # joiner when a cell owns only the value glyphs.
     value_tokens = [token for token in lines[0].tokens if token.text.strip() not in {"Cafe"}]
     assert _cell_text_preserving_vertical_lines(lines[:1], value_tokens) == "12,50"
+
+
+def test_cell_text_two_visual_lines_joined_with_newline() -> None:
+    """A2: two visual lines inside one cell must be separated by \\n, not space.
+
+    V6 reference: | ST-01 | Curva 90°<br>DN 400 | Conferir<br>diâmetro |
+    PDFium delivers two TextLine objects within the same cell bbox; they must
+    be joined with \\n so that _escape_cell() can convert them to <br>.
+    """
+    t1 = TextToken("Curva 90°", BBox(5, 8, 55, 18), [], 1.0, "Curva 90°")
+    t2 = TextToken("DN 400", BBox(5, 23, 40, 33), [], 1.0, "DN 400")
+    line1 = TextLine([t1], BBox(5, 8, 55, 18), None, WritingDirection.LEFT_TO_RIGHT, 0, 0, line_id="L1")
+    line2 = TextLine([t2], BBox(5, 23, 40, 33), None, WritingDirection.LEFT_TO_RIGHT, 1, 1, line_id="L2")
+    result = _cell_text_preserving_vertical_lines([line1, line2], [t1, t2])
+    assert result == "Curva 90°\nDN 400", (
+        f"Expected newline between visual lines, got: {result!r}"
+    )
+
+
+def test_recover_cell_text_preserves_newlines_in_multiline_text() -> None:
+    """A2: recover_cell_text must not flatten \\n to space when text is already multiline.
+
+    The page-text stream replaces all newlines with spaces, so running recovery
+    on a cell that already has \\n would destroy the line structure.
+    """
+    text = "Curva 90°\nDN 400"
+    page_text = "ST-01 Curva 90° DN 400 Conferir diâmetro Regular"
+    result = recover_cell_text(text, page_text)
+    assert result == "Curva 90°\nDN 400", (
+        f"Multiline cell text must be returned unchanged, got: {result!r}"
+    )
+
+
+def test_recover_cell_text_still_repairs_single_line_text() -> None:
+    """A2 regression: recover_cell_text must still fix glyph-box artifacts for single-line cells."""
+    text = "Conferirdiâmetro"
+    page_text = "ST-01 Curva 90° DN 400 Conferir diâmetro Regular"
+    result = recover_cell_text(text, page_text)
+    assert result == "Conferir diâmetro", (
+        f"Single-line cell must be recovered from page text stream, got: {result!r}"
+    )

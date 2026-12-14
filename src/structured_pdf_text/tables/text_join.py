@@ -119,6 +119,11 @@ def recover_cell_text(text: str, extracted_text: str) -> str:
     owned by the cell keep their case even when the page repeats the word
     elsewhere with another capitalization.
     """
+    if "\n" in text:
+        # Multiline structure was set by _cell_text_preserving_vertical_lines;
+        # the page-text stream replaces all newlines with spaces, so recovery
+        # would flatten them. Return the structured text unchanged.
+        return text
     target = _compact(text)
     if len(target) < 2:
         return text
