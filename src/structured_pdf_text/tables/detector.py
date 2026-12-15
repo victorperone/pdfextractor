@@ -708,6 +708,7 @@ def _table_from_grid(
                     confidence=0.95 if tokens else 0.85,
                 )
             )
+    _reattach_unclaimed_tokens(cells, lines, grid_bbox)
     return StructuredTable(
         table_id=region_id,
         page_fragments=[
@@ -725,6 +726,63 @@ def _table_from_grid(
         method=TableMethod.STRICT_GRID,
         header_rows=infer_header_rows(cells),
     )
+
+
+def _reattach_unclaimed_tokens(
+    cells: list[TableCell],
+    lines: list[TextLine],
+    table_bbox: BBox,
+    max_overflow: float = 15.0,
+) -> None:
+    """Reattach tokens that overflowed past a column's detected right edge.
+
+    When the grid detector sets a column right edge slightly narrower than the
+    actual cell content, tokens whose center falls just beyond cell.bbox.x1 are
+    excluded by tokens_in_cell. This pass finds those orphaned tokens and
+    appends them to the nearest cell in the same row.
+    """
+    claimed_ids: set[int] = {id(t) for cell in cells for t in cell.tokens}
+
+    unclaimed = [
+        token
+        for line in lines
+        for token in line.tokens
+        if (
+            id(token) not in claimed_ids
+            and token.bbox.area > 0
+            and token.text.strip()
+            and table_bbox.y0 <= token.bbox.cy <= table_bbox.y1
+            and table_bbox.x0 <= token.bbox.cx <= table_bbox.x1 + max_overflow
+        )
+    ]
+    if not unclaimed:
+        return
+
+    target: dict[int, list] = {}
+    for token in unclaimed:
+        best_cell: TableCell | None = None
+        best_dist = max_overflow + 1.0
+        for cell in cells:
+            if cell.bbox is None:
+                continue
+            if not (cell.bbox.y0 <= token.bbox.cy <= cell.bbox.y1):
+                continue
+            if token.bbox.cx <= cell.bbox.x1:
+                continue
+            dist = token.bbox.cx - cell.bbox.x1
+            if dist < best_dist:
+                best_dist = dist
+                best_cell = cell
+        if best_cell is not None:
+            target.setdefault(id(best_cell), []).append(token)
+
+    for cell in cells:
+        extra = target.get(id(cell))
+        if extra:
+            cell.tokens.extend(extra)
+            cell.text = _cell_text_preserving_vertical_lines(
+                lines, cell.tokens, cell.bbox
+            )
 
 
 def _cell_text_preserving_vertical_lines(

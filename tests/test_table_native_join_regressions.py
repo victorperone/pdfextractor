@@ -155,6 +155,101 @@ def test_monetary_value_not_split() -> None:
     )
 
 
+def test_unclaimed_overflow_token_reattached_to_nearest_cell() -> None:
+    """A5: token whose cx overflows cell.x1 by ≤ 15pt must be reattached to that cell.
+
+    Scenario: right column cell has bbox.x1=150pt but the token 'cod' has cx=156pt
+    (6pt beyond the right edge). Without reattachment the cell text is 'Prateleira'
+    and 'cod' escapes. With reattachment cell text must include both.
+    """
+    from structured_pdf_text.tables.detector import _reattach_unclaimed_tokens
+    from structured_pdf_text.document import TableCell
+
+    t_main = TextToken("Prateleira", BBox(102, 10, 148, 20), [], 1.0, "Prateleira")
+    t_overflow = TextToken("cod", BBox(150, 10, 162, 20), [], 1.0, "cod")
+
+    line = TextLine([t_main, t_overflow], BBox(102, 10, 162, 20), None, WritingDirection.LEFT_TO_RIGHT, 0, 1, line_id="L1")
+
+    # Cell that only claimed t_main (cx=125 ≤ 150); t_overflow cx=156 > 150 → unclaimed
+    cell = TableCell(
+        row=0, col=1, rowspan=1, colspan=1,
+        bbox=BBox(100, 5, 150, 25),
+        text="Prateleira",
+        tokens=[t_main],
+        confidence=0.95,
+    )
+    # table_bbox extends slightly beyond cell to allow the overflow token
+    table_bbox = BBox(50, 5, 165, 25)
+    _reattach_unclaimed_tokens([cell], [line], table_bbox)
+    assert "cod" in cell.text, (
+        f"Overflow token 'cod' must be reattached, got: {cell.text!r}"
+    )
+    assert len(cell.tokens) == 2, (
+        f"Token list must include overflow token, got: {[t.text for t in cell.tokens]}"
+    )
+
+
+def test_overflow_token_beyond_max_distance_not_reattached() -> None:
+    """A5: token at cx > cell.x1 + 15pt must NOT be reattached (too far away).
+
+    Token 'far' sits at cx = 185pt while the nearest cell right edge is at 150pt
+    (distance = 35pt > max_overflow = 15pt). It must stay unclaimed.
+    """
+    from structured_pdf_text.tables.detector import _reattach_unclaimed_tokens
+
+    t_cell = TextToken("Prateleira", BBox(102, 10, 148, 20), [], 1.0, "Prateleira")
+    t_far = TextToken("far", BBox(178, 10, 192, 20), [], 1.0, "far")
+
+    line1 = TextLine([t_cell], BBox(102, 10, 148, 20), None, WritingDirection.LEFT_TO_RIGHT, 0, 1, line_id="L1")
+    line2 = TextLine([t_far], BBox(178, 10, 192, 20), None, WritingDirection.LEFT_TO_RIGHT, 2, 3, line_id="L2")
+
+    from structured_pdf_text.document import TableCell
+    cell = TableCell(
+        row=0, col=0, rowspan=1, colspan=1,
+        bbox=BBox(100, 5, 150, 25),
+        text="Prateleira",
+        tokens=[t_cell],
+        confidence=0.95,
+    )
+    table_bbox = BBox(100, 5, 150, 25)  # table ends at x1=150, token at cx=185 → 35pt away
+    _reattach_unclaimed_tokens([cell], [line1, line2], table_bbox)
+    assert cell.text == "Prateleira", (
+        f"Token 35pt beyond right edge must NOT be reattached, cell text: {cell.text!r}"
+    )
+    assert len(cell.tokens) == 1, (
+        f"Token list must remain unchanged, got: {[t.text for t in cell.tokens]}"
+    )
+
+
+def test_overflow_token_wrong_row_not_reattached() -> None:
+    """A5: token within x-distance threshold but outside the cell y-range must NOT be reattached."""
+    from structured_pdf_text.tables.detector import _reattach_unclaimed_tokens
+    from structured_pdf_text.document import TableCell
+
+    t_cell = TextToken("Prateleira", BBox(102, 10, 148, 20), [], 1.0, "Prateleira")
+    # Token is 10pt beyond x1=150 (within threshold), but its cy=60 is well below cell y1=25
+    t_wrong_row = TextToken("alien", BBox(152, 55, 162, 65), [], 1.0, "alien")
+
+    line1 = TextLine([t_cell], BBox(102, 10, 148, 20), None, WritingDirection.LEFT_TO_RIGHT, 0, 1, line_id="L1")
+    line2 = TextLine([t_wrong_row], BBox(152, 55, 162, 65), None, WritingDirection.LEFT_TO_RIGHT, 2, 3, line_id="L2")
+
+    cell = TableCell(
+        row=0, col=0, rowspan=1, colspan=1,
+        bbox=BBox(100, 5, 150, 25),
+        text="Prateleira",
+        tokens=[t_cell],
+        confidence=0.95,
+    )
+    table_bbox = BBox(100, 5, 165, 70)  # table spans both rows in y; token cx=157 is within
+    _reattach_unclaimed_tokens([cell], [line1, line2], table_bbox)
+    assert cell.text == "Prateleira", (
+        f"Token in wrong row must NOT be reattached, cell text: {cell.text!r}"
+    )
+    assert len(cell.tokens) == 1, (
+        f"Token list must remain unchanged, got: {[t.text for t in cell.tokens]}"
+    )
+
+
 def test_recover_cell_text_preserves_newlines_in_multiline_text() -> None:
     """A2: recover_cell_text must not flatten \\n to space when text is already multiline.
 
