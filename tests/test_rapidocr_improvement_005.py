@@ -81,13 +81,13 @@ def test_line_text_spanning_another_column_is_not_used_for_a_cell():
     line = TextLine(tokens=tokens, bbox=BBox(100, 0, 148, 10), baseline=Baseline(y=10),
                     direction=WritingDirection.LEFT_TO_RIGHT, native_order_min=None, native_order_max=None,
                     text_override="ML-001 Notebook")
-    assert _cell_text_preserving_vertical_lines([line], tokens) == "Notebook"
+    assert _cell_text_preserving_vertical_lines([line], tokens, BBox(0, 0, 500, 100)) == "Notebook"
 
 
 def test_vertical_cell_letters_are_line_breaks_not_literal_br():
     tokens = [_token(c, BBox(10, 12 * i, 16, 12 * i + 9)) for i, c in enumerate("NORTE")]
     lines = [_line(t.text, t.bbox) for t in tokens]
-    text = _cell_text_preserving_vertical_lines(lines, [line.tokens[0] for line in lines])
+    text = _cell_text_preserving_vertical_lines(lines, [line.tokens[0] for line in lines], BBox(0, 0, 100, 100))
     assert text == "N\nO\nR\nT\nE" and "<br>" not in text
 
 

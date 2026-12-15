@@ -703,7 +703,7 @@ def _table_from_grid(
                     rowspan=rs,
                     colspan=cs,
                     bbox=bbox,
-                    text=_cell_text_preserving_vertical_lines(lines, tokens),
+                    text=_cell_text_preserving_vertical_lines(lines, tokens, bbox),
                     tokens=tokens,
                     confidence=0.95 if tokens else 0.85,
                 )
@@ -730,6 +730,7 @@ def _table_from_grid(
 def _cell_text_preserving_vertical_lines(
     lines: list[TextLine],
     tokens: list,
+    cell_bbox: BBox,
 ) -> str:
     """Keep narrow, vertically stacked glyph runs legible in table output.
 
@@ -763,7 +764,8 @@ def _cell_text_preserving_vertical_lines(
     token_ids = {id(token) for token in tokens}
     if not token_ids:
         return ""
-    fragments: list[str] = []
+    # Each entry: (text, x_left, x_right) — geometry used to detect word-wrap.
+    frag_data: list[tuple[str, float, float]] = []
     assigned_ids: set[int] = set()
     raised = _raised_mark_lines(lines, token_ids)
     for line in sorted(lines, key=lambda item: (item.bbox.y0, item.bbox.x0)):
@@ -782,33 +784,49 @@ def _cell_text_preserving_vertical_lines(
             fragment = (join_native_cell_tokens(merged)
                         if all(len(token.text.strip()) <= 1 for token in merged)
                         else join_table_tokens(merged))
-            if fragment:
-                fragments.append(fragment)
-            continue
-        visible_line_ids = {id(token) for token in line.tokens if token.text.strip()}
-        selected_visible_ids = {id(token) for token in line_tokens if token.text.strip()}
-        if (visible_line_ids and visible_line_ids.issubset(selected_visible_ids)
-                and _same_glyphs(line.text, line.tokens)):
-            # PDFium's line assembly already preserves punctuation placement,
-            # baseline offsets and intra-word spacing. Keep that source text
-            # when the cell owns the complete line and the text is exactly
-            # those glyphs (textpage reconciliation can span other columns).
-            fragment = line.text.strip()
         else:
-            ordered_line_tokens = sorted(line_tokens, key=lambda token: token.bbox.x0)
-            if all(len(token.text.strip()) <= 1 for token in ordered_line_tokens):
-                # Character glyphs on one native baseline belong together;
-                # their natural advance can exceed the tiny gap threshold used
-                # for word-token OCR, and punctuation often has a lower top.
-                fragment = join_native_cell_tokens(ordered_line_tokens)
+            visible_line_ids = {id(token) for token in line.tokens if token.text.strip()}
+            selected_visible_ids = {id(token) for token in line_tokens if token.text.strip()}
+            if (visible_line_ids and visible_line_ids.issubset(selected_visible_ids)
+                    and _same_glyphs(line.text, line.tokens)):
+                # PDFium's line assembly already preserves punctuation placement,
+                # baseline offsets and intra-word spacing. Keep that source text
+                # when the cell owns the complete line and the text is exactly
+                # those glyphs (textpage reconciliation can span other columns).
+                fragment = line.text.strip()
             else:
-                fragment = join_table_tokens(ordered_line_tokens)
+                ordered_line_tokens = sorted(line_tokens, key=lambda token: token.bbox.x0)
+                if all(len(token.text.strip()) <= 1 for token in ordered_line_tokens):
+                    # Character glyphs on one native baseline belong together;
+                    # their natural advance can exceed the tiny gap threshold used
+                    # for word-token OCR, and punctuation often has a lower top.
+                    fragment = join_native_cell_tokens(ordered_line_tokens)
+                else:
+                    fragment = join_table_tokens(ordered_line_tokens)
         if fragment:
-            fragments.append(fragment)
+            x_l = min(t.bbox.x0 for t in line_tokens)
+            x_r = max(t.bbox.x1 for t in line_tokens)
+            frag_data.append((fragment, x_l, x_r))
     unassigned = [token for token in tokens if id(token) not in assigned_ids]
-    if unassigned:
-        fragments.append(join_table_tokens(unassigned))
-    return "\n".join(fragment for fragment in fragments if fragment).strip()
+    unassigned_text = join_table_tokens(unassigned) if unassigned else ""
+    if not frag_data:
+        return unassigned_text
+    # Decide separator per consecutive pair: if the two fragments would fit side
+    # by side within the column they were probably word-wrapped — use a space.
+    # If their combined width exceeds the column an intentional line break is the
+    # only way they could appear on separate lines — keep the newline.
+    # word_gap = 3 pt is a conservative minimum inter-word space.
+    cell_w = cell_bbox.width
+    parts: list[str] = [frag_data[0][0]]
+    for i in range(1, len(frag_data)):
+        text_i, left_i, right_i = frag_data[i]
+        _, left_p, right_p     = frag_data[i - 1]
+        combined = (right_p - left_p) + 3.0 + (right_i - left_i)
+        sep = "\n" if combined <= cell_w * 1.05 else " "
+        parts.append(sep + text_i)
+    if unassigned_text:
+        parts.append(" " + unassigned_text)
+    return "".join(parts).strip()
 
 
 _RAISED_MARKS = frozenset("`'\"´^~°ºª’‘“”")

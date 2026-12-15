@@ -208,7 +208,7 @@ def test_raised_marks_stay_in_place_inside_a_cell():
     word = [_token(c, BBox(142 + 4.5 * i, 183.6, 146 + 4.5 * i, 188.3)) for i, c in enumerate("code")]
     marks = [_token("`", BBox(138.2, 181.7, 140.1, 183.2)), _token("`", BBox(161.8, 181.7, 163.7, 183.2))]
     lines = [_line(marks), _line(word)]
-    assert _cell_text_preserving_vertical_lines(lines, [*marks, *word]) == "`code`"
+    assert _cell_text_preserving_vertical_lines(lines, [*marks, *word], BBox(0, 0, 200, 100)) == "`code`"
 
 
 def test_rotated_cell_text_follows_its_line_order():
@@ -216,7 +216,7 @@ def test_rotated_cell_text_follows_its_line_order():
     tokens = [_token(c, BBox(68, 411 - 6 * i, 74, 416 - 6 * i)) for i, c in enumerate(letters)]
     line = _line(tokens, direction=WritingDirection.TOP_TO_BOTTOM)
     line.text_override = letters
-    assert _cell_text_preserving_vertical_lines([line], tokens) == "CONTROLE"
+    assert _cell_text_preserving_vertical_lines([line], tokens, BBox(0, 0, 200, 100)) == "CONTROLE"
 
 
 def test_one_word_status_frame_is_a_scalar_value():

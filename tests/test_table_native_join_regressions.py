@@ -92,7 +92,7 @@ def test_native_decimal_glyphs_keep_order_in_all_table_reconstruction_tiers() ->
     # The strict-grid path passes partial native lines to the same native-cell
     # joiner when a cell owns only the value glyphs.
     value_tokens = [token for token in lines[0].tokens if token.text.strip() not in {"Cafe"}]
-    assert _cell_text_preserving_vertical_lines(lines[:1], value_tokens) == "12,50"
+    assert _cell_text_preserving_vertical_lines(lines[:1], value_tokens, BBox(0, 0, 200, 50)) == "12,50"
 
 
 def test_cell_text_two_visual_lines_joined_with_newline() -> None:
@@ -106,9 +106,52 @@ def test_cell_text_two_visual_lines_joined_with_newline() -> None:
     t2 = TextToken("DN 400", BBox(5, 23, 40, 33), [], 1.0, "DN 400")
     line1 = TextLine([t1], BBox(5, 8, 55, 18), None, WritingDirection.LEFT_TO_RIGHT, 0, 0, line_id="L1")
     line2 = TextLine([t2], BBox(5, 23, 40, 33), None, WritingDirection.LEFT_TO_RIGHT, 1, 1, line_id="L2")
-    result = _cell_text_preserving_vertical_lines([line1, line2], [t1, t2])
+    # combined = 50+3+35 = 88pt; cell_width = 100pt → 88 ≤ 105 → \n
+    result = _cell_text_preserving_vertical_lines([line1, line2], [t1, t2], BBox(0, 0, 100, 40))
     assert result == "Curva 90°\nDN 400", (
         f"Expected newline between visual lines, got: {result!r}"
+    )
+
+
+def test_word_wrap_two_words_uses_space() -> None:
+    """A2-fix: dois fragmentos que juntos não cabem na célula são word-wrap → espaço."""
+    t1 = TextToken("insumos", BBox(5, 10, 35, 20), [], 1.0, "insumos")
+    t2 = TextToken("laboratoriais", BBox(5, 25, 60, 35), [], 1.0, "laboratoriais")
+    line1 = TextLine([t1], BBox(5, 10, 35, 20), None, WritingDirection.LEFT_TO_RIGHT, 0, 0, line_id="L1")
+    line2 = TextLine([t2], BBox(5, 25, 60, 35), None, WritingDirection.LEFT_TO_RIGHT, 1, 1, line_id="L2")
+    # combined = 30+3+55 = 88pt; cell_width = 60pt → 88 > 60*1.05=63 → espaço
+    cell_bbox = BBox(0, 0, 60, 40)
+    result = _cell_text_preserving_vertical_lines([line1, line2], [t1, t2], cell_bbox)
+    assert result == "insumos laboratoriais", (
+        f"Word-wrap fragments must be joined with space, got: {result!r}"
+    )
+
+
+def test_intentional_break_fits_in_cell_uses_newline() -> None:
+    """A2-fix: dois fragmentos que cabem juntos na célula → quebra intencional → \\n."""
+    t1 = TextToken("Curva 90°", BBox(5, 8, 55, 18), [], 1.0, "Curva 90°")
+    t2 = TextToken("DN 400", BBox(5, 23, 40, 33), [], 1.0, "DN 400")
+    line1 = TextLine([t1], BBox(5, 8, 55, 18), None, WritingDirection.LEFT_TO_RIGHT, 0, 0, line_id="L1")
+    line2 = TextLine([t2], BBox(5, 23, 40, 33), None, WritingDirection.LEFT_TO_RIGHT, 1, 1, line_id="L2")
+    # combined = 50+3+35 = 88pt; cell_width = 100pt → 88 ≤ 100*1.05=105 → \n
+    cell_bbox = BBox(0, 0, 100, 40)
+    result = _cell_text_preserving_vertical_lines([line1, line2], [t1, t2], cell_bbox)
+    assert result == "Curva 90°\nDN 400", (
+        f"Intentional break (combined fits) must use newline, got: {result!r}"
+    )
+
+
+def test_monetary_value_not_split() -> None:
+    """A2-fix: 'R$' + '12.531,00' em coluna estreita → word-wrap → espaço, não <br>."""
+    t1 = TextToken("R$", BBox(5, 10, 13, 20), [], 1.0, "R$")
+    t2 = TextToken("12.531,00", BBox(5, 25, 40, 35), [], 1.0, "12.531,00")
+    line1 = TextLine([t1], BBox(5, 10, 13, 20), None, WritingDirection.LEFT_TO_RIGHT, 0, 0, line_id="L1")
+    line2 = TextLine([t2], BBox(5, 25, 40, 35), None, WritingDirection.LEFT_TO_RIGHT, 1, 1, line_id="L2")
+    # combined = 8+3+35 = 46pt; cell_width = 40pt → 46 > 40*1.05=42 → espaço
+    cell_bbox = BBox(0, 0, 40, 40)
+    result = _cell_text_preserving_vertical_lines([line1, line2], [t1, t2], cell_bbox)
+    assert result == "R$ 12.531,00", (
+        f"Monetary value split by word-wrap must be rejoined, got: {result!r}"
     )
 
 
